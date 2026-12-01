@@ -967,6 +967,31 @@ def api_set_telemetry(payload: dict = Body(...)):
     conn.close()
     return {"ok": True, "simulated": True, "lat": lat, "lng": lng, "status": status}
 
+@app.post("/api/reset-api-key")
+def api_reset_api_key():
+    """Clear the Gemini key stored in the local database.
+
+    An environment key is intentionally left alone: it belongs to the operator,
+    not to the browser. The response says whether one is still active.
+    """
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute("UPDATE config SET gemini_key='' WHERE id=1")
+    conn.commit()
+    conn.close()
+
+    env_active = looks_like_gemini_key(os.environ.get("GEMINI_API_KEY", ""))
+    message = "Stored Gemini API key cleared."
+    if env_active:
+        message += (" A GEMINI_API_KEY environment variable is still active; "
+                    "unset it on the server to disable AI completely.")
+    return {
+        "ok": True,
+        "reset": True,
+        "env_key_still_active": env_active,
+        "message": message,
+    }
+
+
 @app.post("/api/save-settings")
 def api_save_settings(payload: dict = Body(...)):
     key = (payload.get("gemini_key") or "").strip()

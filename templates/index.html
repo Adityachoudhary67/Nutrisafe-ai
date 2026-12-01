@@ -381,8 +381,12 @@
         <div class="card-header"><h3>AI analysis</h3><span class="pill" id="h-ai-pill">Checking</span></div>
         <div id="h-ai-status" class="state">Checking…</div>
         <label class="small muted" for="h-gemini-key" style="display:block;margin-top:14px">Gemini API key</label>
-        <input id="h-gemini-key" class="canva-input" type="password" autocomplete="off" placeholder="Leave blank to keep the stored key" style="margin-top:6px">
-        <p class="small muted" style="margin-top:8px">Stored unencrypted in the local SQLite file, exactly like the existing backend.</p>
+        <input id="h-gemini-key" class="canva-input" type="password" autocomplete="off" placeholder="Paste your Gemini API key" style="margin-top:6px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+         <button id="h-save-key" class="btn primary canva-button" type="button">Save key</button>
+         <button id="h-reset-key" class="btn canva-button" type="button" style="color:var(--danger)">Reset key</button>
+        </div>
+        <p class="small muted" style="margin-top:8px">Stored unencrypted in the local SQLite file. Reset clears the database copy; a server-side <code>GEMINI_API_KEY</code> is left untouched.</p>
        </div>
        <div class="card canva-card">
         <div class="card-header"><h3>Emergency messaging</h3><span class="small muted">config table</span></div>
@@ -396,7 +400,7 @@
          <div><strong>High-contrast text</strong><br><span>Applies to this browser session only.</span></div>
          <button id="h-contrast-toggle" class="btn canva-button" type="button" aria-pressed="false">Turn on</button>
         </div>
-        <button id="h-save-settings" class="btn primary canva-button" type="button" style="margin-top:12px">Save settings</button>
+        <button id="h-save-settings" class="btn primary canva-button" type="button" style="margin-top:12px">Save messaging settings</button>
        </div>
       </div>
       <div class="card canva-card" style="margin-top:16px">

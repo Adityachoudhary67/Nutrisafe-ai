@@ -118,6 +118,10 @@ The key is stored in **plain text** either way. Use a restricted key, keep the
 database private, and rotate the key if it is exposed. Values containing spaces
 or unexpected characters are rejected rather than sent to Google.
 
+The Settings panel has a dedicated **Save key** button for the pasted key and a
+**Reset key** button that clears the database copy after confirmation. Reset does
+not remove a server-side `GEMINI_API_KEY` environment variable.
+
 `requirements.txt` installs the `google-genai` package. Without a valid key,
 `/api/scan-food` and `/api/analyze-lab` return HTTP `503` `ai_unavailable`; no
 sample results are generated.

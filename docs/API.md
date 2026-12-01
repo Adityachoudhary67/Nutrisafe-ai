@@ -523,7 +523,7 @@ Persist settings and emergency contacts.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `gemini_key` | string | no | Ignored when blank, so an empty field never erases a stored key |
+| `gemini_key` | string | no | Ignored when blank, so an empty field never erases a stored key; use `/api/reset-api-key` to clear it |
 | `sms_webhook` | string | no | Stored as supplied (trimmed) when the field is present |
 | `auto_open_wa` | boolean | no | Stored as `1`/`0` |
 | `contacts` | array | no | Upsert by `slot`; a slot with blank name **and** blank phone is deleted |
@@ -568,6 +568,38 @@ Notes:
 - `last_status` is preserved for existing contacts and defaults to `Standby`.
 - There is no authentication; anyone who can reach the server can change these
   values.
+
+---
+
+## `POST /api/reset-api-key`
+
+Clear the Gemini API key stored in the local `config` table. This is the Reset
+button in the Settings panel.
+
+**Request** — no body.
+
+```bash
+curl -X POST http://localhost:8000/api/reset-api-key
+```
+
+**Response `200`**
+
+```json
+{
+  "ok": true,
+  "reset": true,
+  "env_key_still_active": false,
+  "message": "Stored Gemini API key cleared."
+}
+```
+
+Notes:
+
+- Only the database copy is cleared. A `GEMINI_API_KEY` environment variable is
+  owned by the server operator and is not modified.
+- When an environment key is still active, `env_key_still_active` is `true` and
+  the message explains how to disable AI completely.
+- The dashboard's **Reset key** button calls this endpoint after confirmation.
 
 ---
 

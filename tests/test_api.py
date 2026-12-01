@@ -206,6 +206,27 @@ class TestApiKeyValidation(TempDatabaseTestCase):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
             self.assertTrue(app_module.api_get_state()["has_api_key"])
 
+    def test_reset_clears_the_stored_key(self):
+        app_module.api_save_settings({"gemini_key": "valid-looking-key-1234567890"})
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            self.assertTrue(app_module.api_get_state()["has_api_key"])
+
+            result = app_module.api_reset_api_key()
+
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["reset"])
+            self.assertFalse(result["env_key_still_active"])
+            self.assertFalse(app_module.api_get_state()["has_api_key"])
+
+    def test_reset_reports_an_active_environment_key(self):
+        app_module.api_save_settings({"gemini_key": "valid-looking-key-1234567890"})
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "env-valid-key-1234567890"}):
+            result = app_module.api_reset_api_key()
+
+            self.assertTrue(result["env_key_still_active"])
+            self.assertIn("environment", result["message"].lower())
+            self.assertTrue(app_module.api_get_state()["has_api_key"])
+
 
 class TestAiAvailability(TempDatabaseTestCase):
     def test_state_reports_ai_availability(self):

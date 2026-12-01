@@ -1033,6 +1033,53 @@
     if (auto) auto.checked = Boolean(state.auto_open_wa);
   }
 
+  function bindApiKeyControls() {
+    var saveKey = UI.$("#saveKey");
+    var resetKey = UI.$("#resetKey");
+
+    if (saveKey) {
+      saveKey.addEventListener("click", async function () {
+        var input = UI.$("#geminiKey");
+        var key = input.value.trim();
+        if (!key) {
+          UI.toast("Paste a Gemini API key first.", "warn");
+          input.focus();
+          return;
+        }
+        UI.setBusy(saveKey, true, "Saving…");
+        try {
+          await Api.saveSettings({ gemini_key: key });
+          input.value = "";
+          UI.toast("Gemini API key saved to the local database.", "success");
+          await loadState({ silent: true });
+        } catch (error) {
+          UI.toast(error.message, "error");
+        } finally {
+          UI.setBusy(saveKey, false);
+        }
+      });
+    }
+
+    if (resetKey) {
+      resetKey.addEventListener("click", async function () {
+        if (!window.confirm("Clear the Gemini API key stored in the local database? A server-side GEMINI_API_KEY is not affected.")) {
+          return;
+        }
+        UI.setBusy(resetKey, true, "Resetting…");
+        try {
+          var result = await Api.resetApiKey();
+          UI.$("#geminiKey").value = "";
+          UI.toast(result.message || "Stored Gemini API key cleared.", "success");
+          await loadState({ silent: true });
+        } catch (error) {
+          UI.toast(error.message, "error");
+        } finally {
+          UI.setBusy(resetKey, false);
+        }
+      });
+    }
+  }
+
   function bindSettings() {
     var form = UI.$("#settingsForm");
     if (!form) return;
@@ -1109,6 +1156,7 @@
     bindLabs();
     bindFacilities();
     bindEmergency();
+    bindApiKeyControls();
     bindSettings();
     bindMisc();
     initEmptyStates();

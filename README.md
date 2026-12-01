@@ -83,7 +83,7 @@ Browser
 FastAPI (nutrisafeee.py)
   ├─ /api/state, /api/scan-food, /api/analyze-lab
   ├─ /api/nearby-medical, /api/emergency-dispatch, /api/cancel-emergency
-  ├─ /api/ambulance-telemetry, /api/save-settings
+  ├─ /api/ambulance-telemetry, /api/save-settings, /api/reset-api-key
   └─ /static/*, gzip, cache headers
         │
         ├──▶ SQLite (config, meals, lab_reports, contacts, ambulance_telemetry)
@@ -223,6 +223,10 @@ The key resolution order is: request form field → stored key → environment.
 A blank Settings field never erases a stored key. Values containing spaces or
 unexpected characters are rejected instead of being sent to Google.
 
+In the Settings panel, **Save key** stores the pasted key and **Reset key**
+clears the database copy after confirmation. Reset does not remove a
+server-side `GEMINI_API_KEY` environment variable.
+
 | Condition | Behaviour |
 |---|---|
 | Package missing or no key | `503 ai_unavailable`; nothing is uploaded, saved or invented |
@@ -315,6 +319,7 @@ Summary:
 | `GET` | `/api/ambulance-telemetry` | Read the telemetry row |
 | `POST` | `/api/ambulance-telemetry` | Upsert the telemetry row |
 | `POST` | `/api/save-settings` | Persist settings and contacts |
+| `POST` | `/api/reset-api-key` | Clear the Gemini key stored in the local database |
 
 Upload limits: 10 MB. Food images: JPEG, PNG, WebP. Lab reports additionally
 accept PDF. The two AI endpoints are rate-limited per client IP; see

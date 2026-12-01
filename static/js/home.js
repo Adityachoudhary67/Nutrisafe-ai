@@ -786,12 +786,48 @@
     var button = $("#h-save-settings");
     button.disabled = true;
     Api.saveSettings({
-      gemini_key: $("#h-gemini-key").value.trim(),
       sms_webhook: $("#h-sms-webhook").value.trim(),
       auto_open_wa: $("#h-auto-wa").checked
     }).then(function () {
+      toast("Messaging settings saved to the local database.", "ok");
+      return loadState();
+    }).catch(function (error) {
+      toast(error.message, "error");
+    }).finally(function () {
+      button.disabled = false;
+    });
+  }
+
+  function saveApiKey() {
+    var input = $("#h-gemini-key");
+    var key = input.value.trim();
+    if (!key) {
+      toast("Paste a Gemini API key first.", "warn");
+      input.focus();
+      return;
+    }
+    var button = $("#h-save-key");
+    button.disabled = true;
+    Api.saveSettings({ gemini_key: key }).then(function () {
+      input.value = "";
+      toast("Gemini API key saved to the local database.", "ok");
+      return loadState();
+    }).catch(function (error) {
+      toast(error.message, "error");
+    }).finally(function () {
+      button.disabled = false;
+    });
+  }
+
+  function resetApiKey() {
+    if (!window.confirm("Clear the Gemini API key stored in the local database? A server-side GEMINI_API_KEY is not affected.")) {
+      return;
+    }
+    var button = $("#h-reset-key");
+    button.disabled = true;
+    Api.resetApiKey().then(function (result) {
       $("#h-gemini-key").value = "";
-      toast("Settings saved to the local database.", "ok");
+      toast(result.message || "Stored Gemini API key cleared.", "ok");
       return loadState();
     }).catch(function (error) {
       toast(error.message, "error");
@@ -944,6 +980,8 @@
 
   function bindSettings() {
     $("#h-save-settings").addEventListener("click", saveSettings);
+    $("#h-save-key").addEventListener("click", saveApiKey);
+    $("#h-reset-key").addEventListener("click", resetApiKey);
     $("#h-save-contacts").addEventListener("click", saveContacts);
 
     var contrast = $("#h-contrast-toggle");

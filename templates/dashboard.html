@@ -454,9 +454,17 @@
                 <label class="field">
                   <span class="field__label">Gemini API key</span>
                   <input class="input" type="password" id="geminiKey" name="gemini_key"
-                         autocomplete="off" placeholder="Leave blank to keep the stored key">
+                         autocomplete="off" placeholder="Paste your Gemini API key">
                   <span class="field__hint" id="keyHint">A saved key is never displayed. Leave blank to keep it.</span>
                 </label>
+
+                <div style="display:flex;gap:var(--space-2);flex-wrap:wrap;margin-top:var(--space-3)">
+                  <button class="btn btn--primary" type="button" id="saveKey">Save key</button>
+                  <button class="btn btn--danger" type="button" id="resetKey">Reset key</button>
+                </div>
+                <p class="field__hint" style="margin-top:var(--space-2)">
+                  Reset clears the database copy; a server-side <code>GEMINI_API_KEY</code> is left untouched.
+                </p>
 
                 <label class="field">
                   <span class="field__label">SMS webhook (optional)</span>

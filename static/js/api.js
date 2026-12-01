@@ -157,6 +157,9 @@
         body: JSON.stringify(payload)
       });
     },
+    resetApiKey: function () {
+      return request("/api/reset-api-key", { method: "POST" });
+    },
     getTelemetry: function () {
       return request("/api/ambulance-telemetry");
     },

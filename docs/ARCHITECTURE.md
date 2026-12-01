@@ -171,7 +171,8 @@ returns `404 no_telemetry` and the page shows “No telemetry”.
 the last 20 meals, all lab reports, all contacts and the telemetry row.
 `POST /api/save-settings` is the write model: it updates the key only when a
 non-blank key is supplied, upserts contact slots, and deletes a slot when both
-name and phone are cleared.
+name and phone are cleared. `POST /api/reset-api-key` clears the database copy
+of the Gemini key; an environment key is left to the server operator.
 
 ---
 
