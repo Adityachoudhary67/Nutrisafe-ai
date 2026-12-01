@@ -15,8 +15,8 @@ NutriSafe AI is a **single-process, local-first web application**. One FastAPI
 process serves the HTML pages, the JSON API and the static assets. State lives
 in a SQLite file on the same machine. The only outbound network calls are:
 
-1. **Google Gemini** — optional, only when a key is configured and a user
-   uploads a food photo or lab report.
+1. **Google Gemini** — only when a key is configured and a user uploads a food
+   photo or lab report.
 2. **OpenStreetMap** (Overpass, with a Nominatim fallback) — only when a user
    asks for nearby medical facilities.
 3. **CDNs** — Chart.js and Leaflet, loaded on demand by the dashboard. The
@@ -206,9 +206,9 @@ Notes:
 
 ## 5. External integrations
 
-### Gemini (optional)
+### Gemini (key required)
 
-- Package: `google-genai` (not installed by default).
+- Package: `google-genai` (installed by `requirements.txt`).
 - Model: `gemini-2.5-flash`, JSON response MIME type.
 - Key resolution order: request form field → `config.gemini_key` → `GEMINI_API_KEY`.
 - When unavailable, the API returns HTTP 503 `ai_unavailable`; no sample data.
@@ -261,6 +261,10 @@ integration. That is a core design rule, not a fallback.
 - **CORS is open by default** (`*`) for local development. Set
   `NUTRISAFE_CORS_ORIGINS` to a comma-separated allow-list when exposing the
   server.
+- **AI endpoints are rate-limited per client IP** (default 20 requests per
+  minute, `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE`; `0` disables). The counter is
+  in memory and per process. This protects the server-side Gemini key from
+  casual quota abuse, not from a determined attacker.
 - **The Gemini key is stored in plain text** in SQLite (or supplied through the
   environment). Use a restricted key, keep the database private, and rotate the
   key if the file is exposed.
@@ -284,7 +288,7 @@ See the “Data and privacy” section of the README for the user-facing version
 | SQLite, no ORM | Zero setup; the schema is small and explicit |
 | No sample clinical data | A health tool must not present invented values as real |
 | Server-rendered HTML + vanilla JS | No build step; works on low-resource devices |
-| Optional Gemini integration | The app is useful without cloud credentials; AI is opt-in |
+| Gemini is key-gated | The package is installed, but no upload is sent to Google without a configured key |
 | Simulation-only SOS | The project must not imply real emergency coverage |
 | `/classic` retained | A rollback path for the original UI; clearly marked legacy |
 
@@ -311,5 +315,6 @@ real dispatch integration, offline map tiles, and automated database migrations.
 - [`../README.md`](../README.md) — overview, features and quick start
 - [`SETUP.md`](SETUP.md) — installation and operation
 - [`API.md`](API.md) — endpoint reference
+- [`DEPLOYMENT.md`](DEPLOYMENT.md) — public hosting and key safety
 - [`../REAL_DATA_AUDIT.md`](../REAL_DATA_AUDIT.md) — what was fabricated and what replaced it
 - [`../PERFORMANCE.md`](../PERFORMANCE.md) — measured delivery numbers

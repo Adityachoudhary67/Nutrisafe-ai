@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import math
 import time
@@ -15,6 +16,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.responses import JSONResponse
 
 try:
     from google import genai
@@ -59,6 +61,38 @@ CORS_ORIGINS = [
     if origin.strip()
 ] or ["*"]
 
+
+def env_int(name: str, default: int) -> int:
+    """Read an integer environment variable without crashing on bad input."""
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Protect the server-side Gemini key when the app is exposed publicly. The
+# limit is per client IP per minute; 0 disables it.
+AI_RATE_LIMIT_PER_MINUTE = max(0, env_int("NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE", 20))
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[tuple[str, int], int] = {}
+
+
+def rate_limit_exceeded(client_host: str, now: float | None = None) -> bool:
+    """Return True when this client has exceeded the AI request allowance."""
+    if AI_RATE_LIMIT_PER_MINUTE <= 0:
+        return False
+    current_window = int((time.time() if now is None else now) // 60)
+    bucket_key = (client_host or "unknown", current_window)
+    with _RATE_LIMIT_LOCK:
+        # Keep the in-memory table bounded during long public deployments.
+        if len(_RATE_LIMIT_BUCKETS) > 4096:
+            for key in [k for k in _RATE_LIMIT_BUCKETS if k[1] < current_window - 1]:
+                del _RATE_LIMIT_BUCKETS[key]
+        count = _RATE_LIMIT_BUCKETS.get(bucket_key, 0) + 1
+        _RATE_LIMIT_BUCKETS[bucket_key] = count
+    return count > AI_RATE_LIMIT_PER_MINUTE
+
+
 app = FastAPI(title="NutriSafe Master Clinical AI Suite")
 
 app.add_middleware(
@@ -67,6 +101,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def limit_ai_requests(request, call_next):
+    """Rate-limit the two endpoints that spend Gemini quota."""
+    if request.method == "POST" and request.url.path in ("/api/scan-food", "/api/analyze-lab"):
+        client_host = request.client.host if request.client else "unknown"
+        if rate_limit_exceeded(client_host):
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": {
+                        "code": "rate_limited",
+                        "message": (
+                            "Too many analysis requests from this address. "
+                            f"The limit is {AI_RATE_LIMIT_PER_MINUTE} per minute. "
+                            "Try again in a minute."
+                        ),
+                    }
+                },
+            )
+    return await call_next(request)
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +173,17 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 FOOD_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 LAB_REPORT_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
+
+# Gemini keys are a single continuous token. This is deliberately permissive
+# (it does not require the historical "AIza" prefix), but it catches pasted
+# descriptions, sentences and values with whitespace.
+GEMINI_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._-]{20,200}$")
+
+
+def looks_like_gemini_key(key: str | None) -> bool:
+    """Return True when a value has the shape of a Gemini API key."""
+    return bool(GEMINI_KEY_PATTERN.match((key or "").strip()))
+
 
 if os.path.isdir(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -260,16 +327,33 @@ if _seed_cleanup:
 
 
 def get_stored_api_key(passed_key: str = "") -> str:
-    if passed_key and len(passed_key.strip()) > 10:
+    """Resolve the Gemini key from the request, the database, then the env.
+
+    Obviously malformed values are ignored instead of being sent to Google.
+    """
+    if passed_key and passed_key.strip():
+        candidate = passed_key.strip()
+        if not looks_like_gemini_key(candidate):
+            raise HTTPException(status_code=400, detail={
+                "code": "invalid_api_key",
+                "message": ("The supplied Gemini API key does not look valid. "
+                            "Paste the key exactly as shown in Google AI Studio; "
+                            "it is a single string without spaces."),
+            })
         conn = sqlite3.connect(DB_FILE)
-        conn.execute("UPDATE config SET gemini_key=? WHERE id=1", (passed_key.strip(),))
+        conn.execute("UPDATE config SET gemini_key=? WHERE id=1", (candidate,))
         conn.commit()
         conn.close()
-        return passed_key.strip()
+        return candidate
+
     conn = sqlite3.connect(DB_FILE)
     row = conn.execute("SELECT gemini_key FROM config WHERE id=1").fetchone()
     conn.close()
-    return (row[0] if row and row[0] else os.environ.get("GEMINI_API_KEY", "")).strip()
+    candidates = [row[0] if row and row[0] else "", os.environ.get("GEMINI_API_KEY", "")]
+    for candidate in candidates:
+        if looks_like_gemini_key(candidate):
+            return candidate.strip()
+    return ""
 
 # =====================================================================
 # 2. BACKEND API ENDPOINTS
@@ -304,13 +388,19 @@ def api_get_state():
     amb = c.fetchone()
     conn.close()
 
-    has_key = bool(cfg and cfg[0] and len(cfg[0]) > 10)
+    stored_key = (cfg[0] if cfg else "") or ""
+    env_key = os.environ.get("GEMINI_API_KEY", "")
+    has_key = looks_like_gemini_key(stored_key) or looks_like_gemini_key(env_key)
     ai_available = bool(GENAI_INSTALLED and has_key)
     if ai_available:
         ai_reason = "Gemini is configured. Uploaded photos and reports are analysed by Google."
     elif not GENAI_INSTALLED:
         ai_reason = ("The google-genai package is not installed on this server, so real AI "
                      "analysis is unavailable. No sample results are generated.")
+    elif stored_key and not looks_like_gemini_key(stored_key) and not looks_like_gemini_key(env_key):
+        ai_reason = ("The saved Gemini API key does not look valid (it contains spaces or "
+                     "unexpected characters). Replace it in Settings with the key from Google "
+                     "AI Studio. No sample results are generated.")
     else:
         ai_reason = ("No Gemini API key is configured, so real AI analysis is unavailable. "
                      "Add a key in Settings. No sample results are generated.")
@@ -340,7 +430,7 @@ async def api_scan_food(
         # No fabricated result is returned: the client is told plainly that real
         # analysis cannot run, and nothing is written to the database.
         reason = ("the google-genai package is not installed on the server"
-                  if not GENAI_INSTALLED else "no Gemini API key is configured")
+                  if not GENAI_INSTALLED else "no valid Gemini API key is configured")
         raise HTTPException(status_code=503, detail={
             "code": "ai_unavailable",
             "message": (f"Real food analysis is unavailable because {reason}. "
@@ -435,7 +525,7 @@ async def api_analyze_lab(
         # No fabricated markers are returned. The client is told that real OCR
         # cannot run, and nothing is written to lab_reports.
         reason = ("the google-genai package is not installed on the server"
-                  if not GENAI_INSTALLED else "no Gemini API key is configured")
+                  if not GENAI_INSTALLED else "no valid Gemini API key is configured")
         raise HTTPException(status_code=503, detail={
             "code": "ai_unavailable",
             "message": (f"Real lab-report analysis is unavailable because {reason}. "
@@ -879,9 +969,16 @@ def api_set_telemetry(payload: dict = Body(...)):
 
 @app.post("/api/save-settings")
 def api_save_settings(payload: dict = Body(...)):
+    key = (payload.get("gemini_key") or "").strip()
+    if key and not looks_like_gemini_key(key):
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_api_key",
+            "message": ("The Gemini API key does not look valid. Paste the key exactly as "
+                        "shown in Google AI Studio; it is a single string without spaces."),
+        })
+
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    key = (payload.get("gemini_key") or "").strip()
     if key:
         # Only overwrite when a real key is supplied; a blank field must not wipe it.
         c.execute("UPDATE config SET gemini_key=? WHERE id=1", (key,))

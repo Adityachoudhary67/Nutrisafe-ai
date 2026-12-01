@@ -51,6 +51,7 @@ the standard FastAPI `422` shape:
 | `400` | Invalid input that passed schema validation (file type, SOS inputs, telemetry range) |
 | `404` | No telemetry row exists |
 | `422` | Missing/malformed required parameter |
+| `429` | AI request rate limit exceeded for this client IP |
 | `500` | Database or template failure |
 | `502` | Gemini failed or returned incomplete JSON |
 | `503` | AI is unavailable (no package or no key) |
@@ -152,8 +153,10 @@ Notes:
 - `meals` is limited to the 20 most recent rows, newest first.
 - `reports` is ordered by `report_date` then `id`, oldest first.
 - `ambulance` is `null` when no telemetry row exists.
-- `ai_available` is `true` only when `google-genai` is installed **and** a key
-  longer than 10 characters is stored.
+- `ai_available` is `true` only when `google-genai` is installed **and** a
+  stored or environment key has a plausible Gemini key shape. Values containing
+  spaces or unexpected characters are reported as invalid instead of being
+  sent to Google.
 - `demo_mode` is the inverse of `ai_available`. It means “AI analysis is
   refused”, not “sample data is shown”.
 - `sms_webhook` is returned in clear text for the settings form. Treat it as a
@@ -206,6 +209,7 @@ curl -X POST http://localhost:8000/api/scan-food \
 | `502` | `ai_incomplete` | Gemini JSON lacked one or more required keys |
 | `500` | `db_error` | The result could not be saved |
 | `503` | `ai_unavailable` | `google-genai` missing or no key configured |
+| `429` | `rate_limited` | Too many analysis requests from this IP |
 
 `503` example:
 
@@ -213,7 +217,7 @@ curl -X POST http://localhost:8000/api/scan-food \
 {
   "detail": {
     "code": "ai_unavailable",
-    "message": "Real food analysis is unavailable because no Gemini API key is configured. Add a Gemini API key in Settings and try again. No sample or placeholder nutrition values are generated.",
+    "message": "Real food analysis is unavailable because no valid Gemini API key is configured. Add a Gemini API key in Settings and try again. No sample or placeholder nutrition values are generated.",
     "ai_available": false,
     "genai_installed": true,
     "has_api_key": false
@@ -281,6 +285,7 @@ curl -X POST http://localhost:8000/api/analyze-lab \
 | `502` | `ai_incomplete` | Missing keys, or `metrics` missing/empty |
 | `500` | `db_error` | The result could not be saved |
 | `503` | `ai_unavailable` | `google-genai` missing or no key configured |
+| `429` | `rate_limited` | Too many analysis requests from this IP |
 
 The most recent report also supplies `required_specialty` and `pathology_code`
 to `/api/nearby-medical`, and is used as context for the next food analysis.
@@ -555,6 +560,9 @@ curl -X POST http://localhost:8000/api/save-settings \
 
 Notes:
 
+- A non-blank `gemini_key` is checked for a plausible key shape. Values with
+  spaces or unexpected characters return `400 invalid_api_key` and are not
+  saved.
 - Fields are limited to 80 characters (`name`, `relation`) and 40 characters
   (`phone`); extra contacts are ignored if `slot` is not an integer.
 - `last_status` is preserved for existing contacts and defaults to `Standby`.
@@ -562,6 +570,32 @@ Notes:
   values.
 
 ---
+
+## Rate limiting
+
+The two AI endpoints — `POST /api/scan-food` and `POST /api/analyze-lab` — are
+rate-limited per client IP per minute. This protects the server-side Gemini key
+when the app is exposed publicly.
+
+| Setting | Default | Behaviour |
+|---|---|---|
+| `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `20` | Maximum requests per IP per minute; `0` disables the limit |
+
+**Response `429`**
+
+```json
+{
+  "detail": {
+    "code": "rate_limited",
+    "message": "Too many analysis requests from this address. The limit is 20 per minute. Try again in a minute."
+  }
+}
+```
+
+The counter is in memory and per process. When running behind a reverse proxy,
+start Uvicorn with `--proxy-headers` and the correct forwarded-IP trust setting
+so the limiter sees the real client address. See
+[`DEPLOYMENT.md`](DEPLOYMENT.md).
 
 ## CORS and content types
 
@@ -577,4 +611,5 @@ Notes:
 
 - [`SETUP.md`](SETUP.md) — installation and operation
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — request flows and data model
+- [`DEPLOYMENT.md`](DEPLOYMENT.md) — public hosting and key safety
 - [`../README.md`](../README.md) — project overview

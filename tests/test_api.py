@@ -133,6 +133,80 @@ class TestUploadValidation(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
 
 
+class TestRateLimit(unittest.TestCase):
+    def setUp(self):
+        self._original_limit = app_module.AI_RATE_LIMIT_PER_MINUTE
+        app_module._RATE_LIMIT_BUCKETS.clear()
+
+    def tearDown(self):
+        app_module.AI_RATE_LIMIT_PER_MINUTE = self._original_limit
+        app_module._RATE_LIMIT_BUCKETS.clear()
+
+    def test_requests_are_allowed_up_to_limit(self):
+        app_module.AI_RATE_LIMIT_PER_MINUTE = 2
+        now = 1_700_000_000.0
+        self.assertFalse(app_module.rate_limit_exceeded("203.0.113.5", now))
+        self.assertFalse(app_module.rate_limit_exceeded("203.0.113.5", now + 1))
+        self.assertTrue(app_module.rate_limit_exceeded("203.0.113.5", now + 2))
+
+    def test_limit_is_per_client_and_per_minute(self):
+        app_module.AI_RATE_LIMIT_PER_MINUTE = 1
+        now = 1_700_000_000.0
+        self.assertFalse(app_module.rate_limit_exceeded("203.0.113.5", now))
+        self.assertTrue(app_module.rate_limit_exceeded("203.0.113.5", now + 1))
+        self.assertFalse(app_module.rate_limit_exceeded("203.0.113.6", now + 1))
+        self.assertFalse(app_module.rate_limit_exceeded("203.0.113.5", now + 61))
+
+    def test_zero_disables_limit(self):
+        app_module.AI_RATE_LIMIT_PER_MINUTE = 0
+        for _ in range(100):
+            self.assertFalse(
+                app_module.rate_limit_exceeded("203.0.113.5", 1_700_000_000.0)
+            )
+
+
+class TestApiKeyValidation(TempDatabaseTestCase):
+    def test_key_with_spaces_is_rejected(self):
+        with self.assertRaises(HTTPException) as ctx:
+            app_module.api_save_settings({"gemini_key": "this is not a real key"})
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.detail["code"], "invalid_api_key")
+
+    def test_invalid_stored_key_is_reported_honestly(self):
+        conn = app_module.sqlite3.connect(app_module.DB_FILE)
+        conn.execute(
+            "UPDATE config SET gemini_key=? WHERE id=1",
+            ("not a real key with spaces",),
+        )
+        conn.commit()
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            state = app_module.api_get_state()
+        self.assertFalse(state["has_api_key"])
+        self.assertIn("does not look valid", state["ai_reason"])
+
+    def test_environment_key_is_used_when_stored_key_is_invalid(self):
+        conn = app_module.sqlite3.connect(app_module.DB_FILE)
+        conn.execute(
+            "UPDATE config SET gemini_key=? WHERE id=1",
+            ("not a real key with spaces",),
+        )
+        conn.commit()
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "env-valid-key-1234567890"}):
+            self.assertEqual(
+                app_module.get_stored_api_key(),
+                "env-valid-key-1234567890",
+            )
+
+    def test_valid_shaped_key_is_accepted(self):
+        app_module.api_save_settings({"gemini_key": "valid-looking-key-1234567890"})
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            self.assertTrue(app_module.api_get_state()["has_api_key"])
+
+
 class TestAiAvailability(TempDatabaseTestCase):
     def test_state_reports_ai_availability(self):
         state = app_module.api_get_state()

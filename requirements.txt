@@ -6,7 +6,6 @@ uvicorn==0.55.0
 pydantic==2.14.4
 python-multipart==0.0.34
 
-# Optional: enables real Gemini 2.5 Flash food and lab analysis.
-# Without it, /api/scan-food and /api/analyze-lab return HTTP 503
-# (ai_unavailable) instead of fabricating results.
-# google-genai>=1.0.0
+# Real Gemini 2.5 Flash food and lab analysis.
+# A valid GEMINI_API_KEY (or a key saved in Settings) is still required.
+google-genai==3.6.1

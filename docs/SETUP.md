@@ -48,10 +48,10 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-
-# Optional: live Gemini analysis
-python -m pip install "google-genai>=1.0.0"
 ```
+
+`requirements.txt` includes `google-genai`; a valid key is still required for
+live analysis.
 
 If `venv` is unavailable in your Termux Python build, install into the user
 site instead:
@@ -72,9 +72,6 @@ python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-
-# Optional
-python -m pip install "google-genai>=1.0.0"
 ```
 
 On Windows, use `py -m venv .venv` if `python3` is not available.
@@ -99,6 +96,7 @@ the file.
 | `NUTRISAFE_HOST` | `0.0.0.0` | Bind address for `python nutrisafeee.py` |
 | `NUTRISAFE_PORT` | `8000` | Port for `python nutrisafeee.py` |
 | `NUTRISAFE_CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+| `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `20` | AI analysis requests per client IP per minute; `0` disables |
 
 For a local-only server, set:
 
@@ -117,11 +115,12 @@ You can configure the key in either of two ways:
    when the database has no stored key.
 
 The key is stored in **plain text** either way. Use a restricted key, keep the
-database private, and rotate the key if it is exposed.
+database private, and rotate the key if it is exposed. Values containing spaces
+or unexpected characters are rejected rather than sent to Google.
 
-Live AI also requires the `google-genai` package. Without either the package or
-a key, `/api/scan-food` and `/api/analyze-lab` return HTTP `503`
-`ai_unavailable`; no sample results are generated.
+`requirements.txt` installs the `google-genai` package. Without a valid key,
+`/api/scan-food` and `/api/analyze-lab` return HTTP `503` `ai_unavailable`; no
+sample results are generated.
 
 ### 4.3 Emergency contacts
 
@@ -262,11 +261,16 @@ Before exposing the server beyond `localhost`:
 
 - [ ] Set `NUTRISAFE_HOST=127.0.0.1` unless LAN access is intentional.
 - [ ] Set `NUTRISAFE_CORS_ORIGINS` to your real origin(s), not `*`.
+- [ ] Set `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` to a small value.
 - [ ] Put the app behind a reverse proxy with TLS and authentication.
 - [ ] Keep `nutrisafe_master.db`, `.env` and backups private.
 - [ ] Use a restricted Gemini key and rotate it if the database leaks.
 - [ ] Do not commit the database, backups, `.env` or logs.
+- [ ] Start from a fresh database with no personal contacts or reports.
 - [ ] Remember that the SOS flow is a simulation; it does not contact anyone.
+
+Public hosting, key management and proxy rules are covered in
+[`DEPLOYMENT.md`](DEPLOYMENT.md). GitHub hosts the code, not the running server.
 
 ---
 
@@ -275,5 +279,6 @@ Before exposing the server beyond `localhost`:
 - [`../README.md`](../README.md) — overview and features
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — components and request flows
 - [`API.md`](API.md) — endpoint reference
+- [`DEPLOYMENT.md`](DEPLOYMENT.md) — public hosting and key safety
 - [`../REAL_DATA_AUDIT.md`](../REAL_DATA_AUDIT.md) — real-data audit
 - [`../PERFORMANCE.md`](../PERFORMANCE.md) — measured performance

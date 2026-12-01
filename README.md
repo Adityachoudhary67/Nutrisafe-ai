@@ -8,7 +8,7 @@ report interpretation, medical resource discovery and emergency response.**
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 NutriSafe AI is a local-first health-insight application built with **FastAPI**,
-**SQLite** and an optional **Gemini 2.5 Flash** integration. It analyses meal
+**SQLite** and a **Gemini 2.5 Flash** integration. It analyses meal
 photos, extracts biomarkers from laboratory reports, finds real nearby medical
 facilities through OpenStreetMap, and demonstrates a clearly labelled emergency
 alert workflow.
@@ -87,7 +87,7 @@ FastAPI (nutrisafeee.py)
   └─ /static/*, gzip, cache headers
         │
         ├──▶ SQLite (config, meals, lab_reports, contacts, ambulance_telemetry)
-        ├──▶ Google Gemini 2.5 Flash   (optional, only on upload)
+        ├──▶ Google Gemini 2.5 Flash   (key required, only on upload)
         └──▶ OpenStreetMap             (Overpass + Nominatim fallback)
 ```
 
@@ -105,7 +105,7 @@ project. Full component and request-flow details are in
 | Backend | Python 3.10+, FastAPI, Starlette, Uvicorn |
 | Validation | Pydantic v2, FastAPI form/body validation |
 | Storage | SQLite via the standard-library `sqlite3` module |
-| AI (optional) | `google-genai`, Gemini 2.5 Flash, JSON response mode |
+| AI (key required) | `google-genai`, Gemini 2.5 Flash, JSON response mode |
 | Geospatial | OpenStreetMap Overpass API, Nominatim fallback, haversine distance |
 | Frontend | Server-rendered HTML, vanilla JavaScript, modern CSS |
 | Visualisation | Chart.js (CDN, on demand), Leaflet (CDN, on demand) |
@@ -124,11 +124,13 @@ No Node.js, bundler, frontend framework or database server is required.
 ├── requirements.txt          Runtime dependencies
 ├── .env.example              Environment template (placeholders only)
 ├── .gitignore                Secrets, databases, backups and caches
+├── Procfile                  Start command for Render/Railway/Heroku-style hosts
 ├── LICENSE                   MIT License
 ├── README.md                 This file
 ├── docs/
 │   ├── ARCHITECTURE.md       Components, request flows and data model
 │   ├── API.md                Endpoint reference with examples
+│   ├── DEPLOYMENT.md         Public hosting, key safety and proxy rules
 │   └── SETUP.md              Installation, operation and troubleshooting
 ├── templates/
 │   ├── index.html            Real-data dashboard at /
@@ -165,10 +167,10 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-
-# Optional: live Gemini analysis
-python -m pip install "google-genai>=1.0.0"
 ```
+
+`requirements.txt` includes `google-genai`. A valid Gemini key is still required
+for live analysis.
 
 ### Standard Python (Linux, macOS, Windows)
 
@@ -180,9 +182,6 @@ python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-
-# Optional
-python -m pip install "google-genai>=1.0.0"
 ```
 
 The full installation and troubleshooting guide is in
@@ -207,20 +206,22 @@ cp .env.example .env
 | `NUTRISAFE_HOST` | `0.0.0.0` | Bind address for `python nutrisafeee.py` |
 | `NUTRISAFE_PORT` | `8000` | Port for `python nutrisafeee.py` |
 | `NUTRISAFE_CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+| `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `20` | AI analysis requests per client IP per minute; `0` disables |
 
 For a server reachable only from the same device, set
 `NUTRISAFE_HOST=127.0.0.1`.
 
 ### Gemini
 
-Live AI requires **both** the `google-genai` package and an API key. Configure
-the key in either place:
+Live AI requires a valid API key. `requirements.txt` installs the
+`google-genai` package. Configure the key in either place:
 
 1. **Dashboard Settings** — stored in the local SQLite `config` table.
 2. **Environment** — `GEMINI_API_KEY` in `.env` or the shell.
 
 The key resolution order is: request form field → stored key → environment.
-A blank Settings field never erases a stored key.
+A blank Settings field never erases a stored key. Values containing spaces or
+unexpected characters are rejected instead of being sent to Google.
 
 | Condition | Behaviour |
 |---|---|
@@ -275,6 +276,26 @@ on mobile. Geolocation requires HTTPS or `localhost`.
 
 ---
 
+### Public deployment
+
+GitHub stores the code; it does not run FastAPI. To make the app reachable by
+other people, deploy it to a host such as Render, Railway, Fly.io or a VPS and
+provide `GEMINI_API_KEY` as a **secret environment variable**. Visitors then use
+the server-side key and never need their own.
+
+**Never commit the key to the repository.** A key in a public repo is a leaked
+key: it can be scraped and abused, and GitHub secret scanning may revoke it.
+
+The current app has no built-in authentication. For a public demo, use a fresh
+database with no personal data, restrict the settings/contacts/emergency routes
+at a reverse proxy, keep the AI rate limit enabled, and serve over HTTPS. The
+included `Procfile` starts the app with proxy headers for hosting platforms.
+
+Full instructions, environment variables and proxy examples:
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+---
+
 ## API documentation
 
 The full endpoint reference — parameters, request bodies, response examples and
@@ -296,7 +317,8 @@ Summary:
 | `POST` | `/api/save-settings` | Persist settings and contacts |
 
 Upload limits: 10 MB. Food images: JPEG, PNG, WebP. Lab reports additionally
-accept PDF.
+accept PDF. The two AI endpoints are rate-limited per client IP; see
+[`docs/API.md`](docs/API.md#rate-limiting).
 
 ---
 
@@ -372,8 +394,8 @@ Measured before/after numbers and the method are in
 ## Limitations
 
 - Gemini output is checked for required keys but not fully schema-validated.
-- Live analysis cannot run without `google-genai` and a key; the app refuses
-  rather than simulating.
+- Live analysis cannot run without a valid Gemini key; the app refuses rather
+  than simulating.
 - CORS defaults to `*` for local development.
 - The Gemini key is stored unencrypted.
 - There is no authentication, multi-user support or audit log.
