@@ -1,0 +1,1117 @@
+/* ==========================================================================
+   NutriSafe AI — dashboard controller
+   Wires the interface to the existing FastAPI endpoints. No fabricated data:
+   every value shown comes from /api/state or an upload response.
+   ========================================================================== */
+
+(function () {
+  "use strict";
+
+  var UI = window.NutriSafeUI;
+  var Api = window.NutriSafeApi;
+  var Charts = window.NutriSafeCharts;
+
+  var app = {
+    state: null,
+    view: "overview",
+    scanFile: null,
+    labFile: null,
+    scanPreviewUrl: null,
+    facilities: [],
+    userLocation: null,
+    selectedFacility: null,
+    map: null,
+    markers: []
+  };
+
+  var VIEWS = {
+    overview: { title: "Overview", subtitle: "Your latest nutrition and health records." },
+    scan: { title: "Scan Meal", subtitle: "Upload a photo and review the analysis." },
+    labs: { title: "Lab Reports", subtitle: "Extract markers and read a plain-language summary." },
+    facilities: { title: "Nearby Care", subtitle: "Live OpenStreetMap results around your location." },
+    emergency: { title: "Emergency", subtitle: "A clearly labelled simulation of the alert flow." },
+    settings: { title: "Settings", subtitle: "Local configuration and emergency contacts." }
+  };
+
+  /* ======================================================================
+     Navigation
+     ====================================================================== */
+
+  function showView(name, options) {
+    options = options || {};
+    if (!VIEWS[name]) name = "overview";
+    app.view = name;
+
+    UI.$$(".view").forEach(function (section) {
+      section.classList.toggle("is-active", section.id === "view-" + name);
+    });
+
+    UI.$$("[data-view]").forEach(function (button) {
+      if (button.getAttribute("data-view") === name) {
+        button.setAttribute("aria-current", "page");
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    });
+
+    var title = UI.$("#viewTitle");
+    var subtitle = UI.$("#viewSubtitle");
+    if (title) title.textContent = VIEWS[name].title;
+    if (subtitle) subtitle.textContent = VIEWS[name].subtitle;
+
+    if (!options.silentHash) {
+      history.replaceState(null, "", "#" + name);
+    }
+
+    closeSidebar();
+    if (name === "overview") renderCharts();
+    if (name === "facilities" && app.map) {
+      setTimeout(function () { app.map.invalidateSize(); }, 120);
+    }
+    window.scrollTo({ top: 0, behavior: UI.prefersReducedMotion() ? "auto" : "smooth" });
+  }
+
+  function bindNavigation() {
+    document.addEventListener("click", function (event) {
+      var trigger = event.target.closest("[data-view]");
+      if (trigger) {
+        event.preventDefault();
+        showView(trigger.getAttribute("data-view"));
+        return;
+      }
+      var link = event.target.closest("[data-view-link]");
+      if (link) {
+        event.preventDefault();
+        showView(link.getAttribute("data-view-link"));
+      }
+    });
+
+    var hash = (location.hash || "").replace("#", "");
+    if (hash && VIEWS[hash]) showView(hash, { silentHash: true });
+
+    window.addEventListener("hashchange", function () {
+      var next = (location.hash || "").replace("#", "");
+      if (next && VIEWS[next] && next !== app.view) showView(next, { silentHash: true });
+    });
+  }
+
+  function closeSidebar() {
+    var sidebar = UI.$("#sidebar");
+    var toggle = UI.$("#sidebarToggle");
+    if (sidebar) sidebar.classList.remove("is-open");
+    if (toggle) toggle.setAttribute("aria-expanded", "false");
+    var backdrop = UI.$(".sidebar-backdrop");
+    if (backdrop) backdrop.remove();
+  }
+
+  function bindSidebar() {
+    var toggle = UI.$("#sidebarToggle");
+    var sidebar = UI.$("#sidebar");
+    if (!toggle || !sidebar) return;
+
+    toggle.addEventListener("click", function () {
+      var open = !sidebar.classList.contains("is-open");
+      sidebar.classList.toggle("is-open", open);
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open && window.innerWidth <= 980) {
+        var backdrop = document.createElement("div");
+        backdrop.className = "sidebar-backdrop";
+        backdrop.addEventListener("click", closeSidebar);
+        document.body.appendChild(backdrop);
+      } else {
+        var existing = UI.$(".sidebar-backdrop");
+        if (existing) existing.remove();
+      }
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") closeSidebar();
+    });
+  }
+
+  /* ======================================================================
+     State loading
+     ====================================================================== */
+
+  async function loadState(options) {
+    options = options || {};
+    if (options.silent !== true) {
+      UI.$("#statMeals").textContent = "…";
+    }
+
+    try {
+      app.state = await Api.state();
+      renderMode(app.state);
+      renderOverview(app.state);
+      renderContacts(app.state);
+      renderSettings(app.state);
+      renderLabHistory(app.state);
+      updateSosContext();
+    } catch (error) {
+      UI.toast(error.message, "error");
+      var modeText = UI.$("#modePillText");
+      if (modeText) modeText.textContent = "Offline";
+      if (UI.$("#statMeals")) UI.$("#statMeals").textContent = "—";
+    }
+  }
+
+  function renderMode(state) {
+    var available = Boolean(state.ai_available);
+    var pill = UI.$("#modePillText");
+    var pillWrap = UI.$("#modePill");
+    if (pill) pill.textContent = available ? "Live AI mode" : "AI unavailable";
+    if (pillWrap) {
+      pillWrap.classList.toggle("status-pill--demo", !available);
+    }
+
+    var title = UI.$("#sidebarModeTitle");
+    var text = UI.$("#sidebarModeText");
+    if (title) title.textContent = available ? "Live AI mode" : "AI unavailable";
+    if (text) {
+      text.textContent = available
+        ? "A Gemini key is configured; uploads are sent to Google for analysis."
+        : (state.ai_reason || "Real AI analysis is unavailable. Uploads are refused instead of returning sample data.");
+    }
+
+    var alert = UI.$("#scanModeText");
+    if (alert) {
+      alert.innerHTML = available
+        ? "<strong>Live AI mode.</strong> Your photo is sent to Gemini for analysis and saved to " +
+          "your local meal history."
+        : "<strong>Real AI analysis is unavailable.</strong> " +
+          UI.escapeHtml(state.ai_reason || "Add a Gemini API key in Settings.") +
+          " Uploads are refused instead of returning sample results.";
+    }
+  }
+
+  /* ======================================================================
+     Overview
+     ====================================================================== */
+
+  function totalsFor(meals) {
+    return (meals || []).reduce(function (acc, meal) {
+      acc.protein += Number(meal.protein_g) || 0;
+      acc.carbs += Number(meal.carbs_g) || 0;
+      acc.fat += Number(meal.fat_g) || 0;
+      acc.calories += Number(meal.calories) || 0;
+      return acc;
+    }, { protein: 0, carbs: 0, fat: 0, calories: 0 });
+  }
+
+  function renderOverview(state) {
+    var meals = state.meals || [];
+    var reports = state.reports || [];
+    var contacts = state.contacts || [];
+
+    UI.$("#statMeals").textContent = String(meals.length);
+    UI.$("#statReports").textContent = String(reports.length);
+    UI.$("#statContacts").textContent = String(contacts.length);
+
+    var totals = totalsFor(meals);
+    UI.$("#statCalories").textContent = meals.length
+      ? Math.round(totals.calories / meals.length).toLocaleString() + " kcal"
+      : "—";
+
+    renderCharts();
+    renderRecentMeals(meals);
+    renderRecentLabs(reports);
+  }
+
+  function renderCharts() {
+    if (!app.state) return;
+    var meals = app.state.meals || [];
+
+    var trendWrap = UI.$("#trendWrap");
+    var trendEmpty = UI.$("#trendEmpty");
+    var macroWrap = UI.$("#macroWrap");
+    var macroEmpty = UI.$("#macroEmpty");
+
+    if (!Charts.available()) {
+      if (trendWrap) trendWrap.hidden = true;
+      if (macroWrap) macroWrap.hidden = true;
+      if (trendEmpty) {
+        trendEmpty.hidden = false;
+        trendEmpty.innerHTML = UI.emptyState("", "Charts unavailable",
+          "The Chart.js library could not load. Connect to the internet and refresh, or read the tables below.");
+      }
+      if (macroEmpty) {
+        macroEmpty.hidden = false;
+        macroEmpty.innerHTML = UI.emptyState("", "Charts unavailable",
+          "The Chart.js library could not load.");
+      }
+      return;
+    }
+
+    var hasMeals = meals.length > 0;
+    var totals = totalsFor(meals);
+
+    if (trendWrap) trendWrap.hidden = !hasMeals;
+    if (trendEmpty) {
+      trendEmpty.hidden = hasMeals;
+      if (!hasMeals) {
+        trendEmpty.innerHTML = UI.emptyState("", "No meals logged yet",
+          "Scan a meal and the calorie trend will appear here.",
+          '<button class="btn btn--primary btn--sm" type="button" data-view-link="scan">Scan a meal</button>');
+      }
+    }
+
+    if (macroWrap) macroWrap.hidden = !hasMeals;
+    if (macroEmpty) {
+      macroEmpty.hidden = hasMeals;
+      if (!hasMeals) {
+        macroEmpty.innerHTML = UI.emptyState("", "No macro data",
+          "Protein, carbohydrate and fat totals appear after your first saved analysis.");
+      }
+    }
+
+    if (hasMeals) {
+      Charts.renderTrend(UI.$("#trendCanvas"), meals);
+      Charts.renderMacros(UI.$("#macroCanvas"), totals);
+    }
+  }
+
+  function renderRecentMeals(meals) {
+    var host = UI.$("#recentMeals");
+    if (!host) return;
+
+    if (!meals.length) {
+      host.innerHTML = UI.emptyState("", "No meals yet",
+        "Your scanned meals will be listed here with their nutrition summary.",
+        '<button class="btn btn--primary btn--sm" type="button" data-view-link="scan">Analyse a meal</button>');
+      return;
+    }
+
+    var rows = meals.slice(0, 5).map(function (meal) {
+      return (
+        "<tr>" +
+          "<td>" + UI.escapeHtml(meal.dish_name || "Unnamed meal") + "</td>" +
+          "<td>" + UI.escapeHtml(UI.formatDate(meal.timestamp, true)) + "</td>" +
+          "<td>" + UI.formatNumber(meal.calories) + "</td>" +
+          "<td>" + UI.formatNumber(meal.protein_g, 1) + " g</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    host.innerHTML =
+      '<div class="table-wrap"><table class="table">' +
+        "<thead><tr><th>Meal</th><th>When</th><th>Calories</th><th>Protein</th></tr></thead>" +
+        "<tbody>" + rows + "</tbody>" +
+      "</table></div>";
+  }
+
+  function renderRecentLabs(reports) {
+    var host = UI.$("#recentLabs");
+    if (!host) return;
+
+    if (!reports.length) {
+      host.innerHTML = UI.emptyState("", "No reports yet",
+        "Upload a lab report to see extracted markers and a summary here.",
+        '<button class="btn btn--primary btn--sm" type="button" data-view-link="labs">Upload a report</button>');
+      return;
+    }
+
+    var items = reports.slice(-3).reverse().map(function (report) {
+      return (
+        '<div class="result-row">' +
+          "<span>" + UI.escapeHtml(UI.formatDate(report.report_date)) + "</span>" +
+          "<strong>" + UI.escapeHtml(report.recommended_specialty || "General review") + "</strong>" +
+        "</div>"
+      );
+    }).join("");
+
+    host.innerHTML = '<div class="result-list">' + items + "</div>";
+  }
+
+  /* ======================================================================
+     Food scanning
+     ====================================================================== */
+
+  function validateFile(file, allowed, maxBytes) {
+    if (!file) return "Choose a file first.";
+    if (allowed.indexOf(file.type) === -1) {
+      return "Unsupported file type. Allowed: " + allowed.join(", ") + ".";
+    }
+    if (file.size > maxBytes) {
+      return "That file is " + UI.formatBytes(file.size) + "; the limit is 10 MB.";
+    }
+    return "";
+  }
+
+  function bindScan() {
+    var input = UI.$("#scanFile");
+    var form = UI.$("#scanForm");
+    var submit = UI.$("#scanSubmit");
+    var clear = UI.$("#scanClear");
+    var drop = UI.$("#scanDrop");
+    var preview = UI.$("#scanPreview");
+    var previewImg = UI.$("#scanPreviewImg");
+    var previewMeta = UI.$("#scanPreviewMeta");
+    if (!input || !form) return;
+
+    function setFile(file) {
+      var problem = validateFile(file, ["image/jpeg", "image/png", "image/webp"], 10 * 1024 * 1024);
+      if (problem) {
+        UI.toast(problem, "error");
+        return;
+      }
+      app.scanFile = file;
+      if (app.scanPreviewUrl) URL.revokeObjectURL(app.scanPreviewUrl);
+      app.scanPreviewUrl = URL.createObjectURL(file);
+      previewImg.src = app.scanPreviewUrl;
+      previewMeta.textContent = file.name + " · " + UI.formatBytes(file.size);
+      preview.hidden = false;
+      submit.disabled = false;
+    }
+
+    input.addEventListener("change", function () {
+      if (input.files && input.files[0]) setFile(input.files[0]);
+    });
+
+    ["dragenter", "dragover"].forEach(function (name) {
+      drop.addEventListener(name, function (event) {
+        event.preventDefault();
+        drop.classList.add("is-dragging");
+      });
+    });
+
+    ["dragleave", "drop"].forEach(function (name) {
+      drop.addEventListener(name, function (event) {
+        event.preventDefault();
+        drop.classList.remove("is-dragging");
+      });
+    });
+
+    drop.addEventListener("drop", function (event) {
+      var file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+      if (file) setFile(file);
+    });
+
+    if (clear) {
+      clear.addEventListener("click", function () {
+        app.scanFile = null;
+        input.value = "";
+        preview.hidden = true;
+        submit.disabled = true;
+        if (app.scanPreviewUrl) {
+          URL.revokeObjectURL(app.scanPreviewUrl);
+          app.scanPreviewUrl = null;
+        }
+      });
+    }
+
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      if (!app.scanFile) {
+        UI.toast("Choose a meal photo first.", "warning");
+        return;
+      }
+
+      UI.setBusy(submit, true, "Analysing…");
+      var empty = UI.$("#scanEmpty");
+      if (empty) empty.innerHTML = '<div class="skeleton skeleton--block"></div><div class="skeleton skeleton--text"></div><div class="skeleton skeleton--text"></div>';
+
+      try {
+        var result = await Api.scanFood(app.scanFile);
+        renderScanResult(result);
+        UI.toast("Meal analysed and saved.", "success");
+        await loadState({ silent: true });
+      } catch (error) {
+        renderScanError(error.message);
+        UI.toast(error.message, "error");
+      } finally {
+        UI.setBusy(submit, false);
+      }
+    });
+  }
+
+  function renderScanResult(result) {
+    var host = UI.$("#scanResult");
+    var empty = UI.$("#scanEmpty");
+    var badge = UI.$("#scanResultBadge");
+    var sub = UI.$("#scanResultSub");
+    if (!host) return;
+
+    if (empty) {
+      empty.hidden = true;
+      empty.innerHTML = "";
+    }
+    host.hidden = false;
+
+    if (badge) {
+      badge.hidden = false;
+      badge.className = "badge badge--live";
+      badge.textContent = "Saved";
+    }
+    if (sub) sub.textContent = "Analysed and saved";
+
+    var notice = result.notice
+      ? '<div class="alert alert--warning" style="margin-bottom:var(--space-4)">' +
+          '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+          "<span>" + UI.escapeHtml(result.notice) + "</span></div>"
+      : "";
+
+    host.innerHTML =
+      notice +
+      "<h4 style=\"margin-bottom:var(--space-1)\">" + UI.escapeHtml(result.dish_name) + "</h4>" +
+      "<p class=\"card__sub\" style=\"margin-bottom:var(--space-4)\">Estimated portion: " +
+        UI.formatNumber(result.portion_grams) + " g</p>" +
+      '<div class="macro-chips" style="margin-bottom:var(--space-4)">' +
+        '<span class="chip">Calories <b>' + UI.formatNumber(result.calories) + " kcal</b></span>" +
+        '<span class="chip">Protein <b>' + UI.formatNumber(result.protein_g, 1) + " g</b></span>" +
+        '<span class="chip">Carbs <b>' + UI.formatNumber(result.carbs_g, 1) + " g</b></span>" +
+        '<span class="chip">Fat <b>' + UI.formatNumber(result.fat_g, 1) + " g</b></span>" +
+      "</div>" +
+      '<div class="result-list" style="margin-bottom:var(--space-4)">' +
+        '<div class="result-row"><span>Iron</span><strong>' + UI.formatNumber(result.iron_mg, 1) + " mg</strong></div>" +
+        '<div class="result-row"><span>Fibre</span><strong>' + UI.formatNumber(result.fiber_g, 1) + " g</strong></div>" +
+        '<div class="result-row"><span>Highlight</span><strong>' + UI.escapeHtml(result.organ_synergy || "—") + "</strong></div>" +
+      "</div>" +
+      '<div class="alert">' +
+        '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+        "<span>" + UI.escapeHtml(result.clinical_summary || "") + "</span>" +
+      "</div>" +
+      '<p class="field__hint" style="margin-top:var(--space-3)">Estimates only. Nutrition values vary with portion size and preparation.</p>';
+  }
+
+  function renderScanError(message) {
+    var host = UI.$("#scanResult");
+    var empty = UI.$("#scanEmpty");
+    var badge = UI.$("#scanResultBadge");
+    if (empty) empty.hidden = true;
+    if (badge) badge.hidden = true;
+    if (host) {
+      host.hidden = false;
+      host.innerHTML =
+        '<div class="alert alert--danger">' +
+          '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>' +
+          "<span><strong>Analysis failed.</strong> " + UI.escapeHtml(message) + "</span>" +
+        "</div>";
+    }
+  }
+
+  /* ======================================================================
+     Lab reports
+     ====================================================================== */
+
+  function bindLabs() {
+    var input = UI.$("#labFile");
+    var form = UI.$("#labForm");
+    var submit = UI.$("#labSubmit");
+    var clear = UI.$("#labClear");
+    var preview = UI.$("#labPreview");
+    var meta = UI.$("#labPreviewMeta");
+    var dateInput = UI.$("#labDate");
+    if (!input || !form) return;
+
+    if (dateInput) dateInput.value = new Date().toISOString().slice(0, 10);
+
+    function setFile(file) {
+      var problem = validateFile(file,
+        ["image/jpeg", "image/png", "image/webp", "application/pdf"], 10 * 1024 * 1024);
+      if (problem) {
+        UI.toast(problem, "error");
+        return;
+      }
+      app.labFile = file;
+      meta.textContent = file.name + " · " + UI.formatBytes(file.size);
+      preview.hidden = false;
+      submit.disabled = false;
+    }
+
+    input.addEventListener("change", function () {
+      if (input.files && input.files[0]) setFile(input.files[0]);
+    });
+
+    if (clear) {
+      clear.addEventListener("click", function () {
+        app.labFile = null;
+        input.value = "";
+        preview.hidden = true;
+        submit.disabled = true;
+      });
+    }
+
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      if (!app.labFile) {
+        UI.toast("Choose a report file first.", "warning");
+        return;
+      }
+      if (!dateInput.value) {
+        UI.toast("Choose the report date.", "warning");
+        dateInput.focus();
+        return;
+      }
+
+      UI.setBusy(submit, true, "Reading report…");
+      UI.$("#labResult").innerHTML = '<div class="skeleton skeleton--block"></div><div class="skeleton skeleton--text"></div>';
+
+      try {
+        var result = await Api.analyzeLab(app.labFile, dateInput.value);
+        renderLabResult(result);
+        UI.toast("Report analysed and saved.", "success");
+        await loadState({ silent: true });
+      } catch (error) {
+        UI.$("#labResult").innerHTML =
+          '<div class="alert alert--danger">' +
+            '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>' +
+            "<span><strong>Could not read the report.</strong> " + UI.escapeHtml(error.message) + "</span>" +
+          "</div>";
+        UI.toast(error.message, "error");
+      } finally {
+        UI.setBusy(submit, false);
+      }
+    });
+  }
+
+  function statusBadge(status) {
+    var value = String(status || "").toUpperCase();
+    var cls = "badge";
+    if (value === "LOW" || value === "HIGH") cls += " badge--danger";
+    else if (value === "NORMAL" || value === "OPTIMAL") cls += " badge--live";
+    else if (value === "BORDERLINE") cls += " badge--demo";
+    return '<span class="' + cls + '">' + UI.escapeHtml(value || "—") + "</span>";
+  }
+
+  function renderLabResult(result) {
+    var host = UI.$("#labResult");
+    var sub = UI.$("#labResultSub");
+    var badge = UI.$("#labResultBadge");
+    if (!host) return;
+
+    if (sub) sub.textContent = "Extracted and saved";
+    if (badge) {
+      badge.hidden = false;
+      badge.className = "badge badge--live";
+      badge.textContent = "Saved";
+    }
+
+    var notice = result.notice
+      ? '<div class="alert alert--warning" style="margin-bottom:var(--space-4)">' +
+          '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+          "<span>" + UI.escapeHtml(result.notice) + "</span></div>"
+      : "";
+
+    var rows = (result.metrics || []).map(function (metric) {
+      return (
+        "<tr>" +
+          "<td>" + UI.escapeHtml(metric.name) + "</td>" +
+          "<td>" + UI.escapeHtml(String(metric.value)) + " " + UI.escapeHtml(metric.unit || "") + "</td>" +
+          "<td>" + statusBadge(metric.status) + "</td>" +
+          "<td>" + UI.escapeHtml(metric.ref_range || "—") + "</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    var foods = (result.recommended_foods || []).map(function (item) {
+      return (
+        '<div class="result-row" style="align-items:flex-start">' +
+          "<span style=\"flex:1\"><strong>" + UI.escapeHtml(item.foods) + "</strong><br>" +
+          UI.escapeHtml(item.clinical_reason || "") + "</span>" +
+          "<span class=\"badge badge--info\">" + UI.escapeHtml(item.biomarker_target || "General") + "</span>" +
+        "</div>"
+      );
+    }).join("");
+
+    host.innerHTML =
+      notice +
+      '<div class="table-wrap" style="margin-bottom:var(--space-4)">' +
+        '<table class="table"><thead><tr><th>Marker</th><th>Value</th><th>Status</th><th>Reference</th></tr></thead>' +
+        "<tbody>" + rows + "</tbody></table></div>" +
+      '<div class="alert" style="margin-bottom:var(--space-4)">' +
+        '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+        "<span>" + UI.escapeHtml(result.ai_clinical_analysis || "") + "</span></div>" +
+      (foods ? '<h4 style="margin-bottom:var(--space-2)">Suggested foods</h4><div class="result-list">' + foods + "</div>" : "") +
+      '<p class="field__hint" style="margin-top:var(--space-3)">' +
+        "Suggested specialty: " + UI.escapeHtml(result.recommended_specialty || "General physician") +
+        ". This is not a diagnosis." +
+      "</p>";
+  }
+
+  function renderLabHistory(state) {
+    var host = UI.$("#labHistory");
+    if (!host) return;
+    var reports = state.reports || [];
+
+    if (!reports.length) {
+      host.innerHTML = UI.emptyState("", "No saved reports",
+        "Reports analysed with a Gemini key are stored here. Demo results are not saved.");
+      return;
+    }
+
+    var rows = reports.slice().reverse().map(function (report) {
+      var markerCount = (report.metrics || []).length;
+      return (
+        "<tr>" +
+          "<td>" + UI.escapeHtml(UI.formatDate(report.report_date)) + "</td>" +
+          "<td>" + markerCount + " marker" + (markerCount === 1 ? "" : "s") + "</td>" +
+          "<td>" + UI.escapeHtml(report.recommended_specialty || "—") + "</td>" +
+          "<td>" + UI.escapeHtml((report.ai_clinical_analysis || "").slice(0, 90)) + "…</td>" +
+        "</tr>"
+      );
+    }).join("");
+
+    host.innerHTML =
+      '<div class="table-wrap"><table class="table">' +
+        "<thead><tr><th>Date</th><th>Markers</th><th>Specialty</th><th>Summary</th></tr></thead>" +
+        "<tbody>" + rows + "</tbody></table></div>";
+  }
+
+  /* ======================================================================
+     Nearby facilities (live Overpass)
+     ====================================================================== */
+
+  function bindFacilities() {
+    var button = UI.$("#locateBtn");
+    if (!button) return;
+
+    button.addEventListener("click", locateFacilities);
+
+    UI.$("#facilityList").innerHTML = UI.emptyState("", "No location yet",
+      "Choose “Find facilities near me” to query OpenStreetMap within 3 km.");
+  }
+
+  function setFacilitySource(text, kind) {
+    var badge = UI.$("#facilitySource");
+    if (!badge) return;
+    badge.textContent = text;
+    badge.className = "badge " + (kind || "");
+  }
+
+  async function locateFacilities() {
+    var button = UI.$("#locateBtn");
+    var list = UI.$("#facilityList");
+
+    if (!navigator.geolocation) {
+      UI.toast("This browser does not support location access.", "error");
+      return;
+    }
+
+    UI.setBusy(button, true, "Locating…");
+    list.innerHTML = '<div class="skeleton skeleton--block"></div>';
+    setFacilitySource("Locating…", "badge--info");
+
+    navigator.geolocation.getCurrentPosition(
+      async function (position) {
+        var lat = position.coords.latitude;
+        var lng = position.coords.longitude;
+        app.userLocation = { lat: lat, lng: lng };
+        updateSosContext();
+        try {
+          var data = await Api.nearbyMedical(lat, lng);
+          renderFacilities(data, lat, lng);
+        } catch (error) {
+          list.innerHTML = UI.emptyState("", "Lookup failed", error.message,
+            '<button class="btn btn--subtle btn--sm" type="button" id="retryFacilities">Try again</button>');
+          bindRetry();
+          setFacilitySource("Unavailable", "badge--danger");
+          UI.toast(error.message, "error");
+        } finally {
+          UI.setBusy(button, false);
+        }
+      },
+      function (error) {
+        UI.setBusy(button, false);
+        var message = error.code === error.PERMISSION_DENIED
+          ? "Location permission was denied. Allow it in your browser settings and try again."
+          : "Could not determine your location. Check GPS or network access.";
+        list.innerHTML = UI.emptyState("", "Location unavailable", message,
+          '<button class="btn btn--subtle btn--sm" type="button" id="retryFacilities">Try again</button>');
+        bindRetry();
+        setFacilitySource("No location", "badge--danger");
+      },
+      { enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 }
+    );
+  }
+
+  function bindRetry() {
+    var retry = UI.$("#retryFacilities");
+    if (retry) retry.addEventListener("click", locateFacilities);
+  }
+
+  function renderFacilities(data, lat, lng) {
+    var list = UI.$("#facilityList");
+    var facilities = data.top_3_matches || [];
+    app.facilities = facilities;
+    if (app.selectedFacility && !facilities.some(function (facility) {
+      return facility.name === app.selectedFacility.name;
+    })) {
+      app.selectedFacility = null;
+    }
+
+    if (data.source === "overpass" || data.source === "nominatim") {
+      var label = data.source_label || "OpenStreetMap";
+      setFacilitySource((data.cached ? "Cached · " : "Live · ") + label, "badge--live");
+    } else {
+      setFacilitySource("Unavailable", "badge--danger");
+    }
+
+    if (!facilities.length) {
+      list.innerHTML = UI.emptyState("", "No facilities found",
+        data.error || "OpenStreetMap returned no hospitals, clinics or pharmacies within 3 km.",
+        '<button class="btn btn--subtle btn--sm" type="button" id="retryFacilities">Try again</button>');
+      bindRetry();
+      renderMap(lat, lng, []);
+      return;
+    }
+
+    list.innerHTML = '<div class="facility-list">' + facilities.map(function (facility, index) {
+      var selected = app.selectedFacility && app.selectedFacility.name === facility.name;
+      return (
+        '<div class="facility' + (selected ? " facility--selected" : "") + '">' +
+          '<div class="facility__icon"><svg width="20" height="20" aria-hidden="true">' +
+            '<use href="/static/img/icons.svg#i-pin"></use></svg></div>' +
+          "<div>" +
+            '<p class="facility__name">' + UI.escapeHtml(facility.name) + "</p>" +
+            '<p class="facility__meta">' +
+              UI.escapeHtml(facility.facility_type) +
+              " · " + UI.formatNumber(facility.distance_km, 1) + " km" +
+              (facility.address ? " · " + UI.escapeHtml(facility.address) : "") +
+              (facility.phone ? " · " + UI.escapeHtml(facility.phone) : " · no phone listed") +
+            "</p>" +
+          "</div>" +
+          '<div class="facility__actions">' +
+            '<a class="btn btn--subtle btn--sm" href="' + UI.escapeHtml(facility.maps_url) +
+              '" target="_blank" rel="noopener noreferrer">Directions</a>' +
+            (facility.phone
+              ? '<a class="btn btn--ghost btn--sm" href="tel:' + UI.escapeHtml(facility.phone.replace(/\s+/g, "")) + '">Call</a>'
+              : "") +
+            '<button class="btn btn--ghost btn--sm" type="button" data-facility="' + index + '">' +
+              (selected ? "Selected for SOS" : "Use for SOS") + "</button>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("") + "</div>";
+
+    UI.$$("[data-facility]").forEach(function (button) {
+      button.addEventListener("click", function () {
+        var index = Number(button.getAttribute("data-facility"));
+        app.selectedFacility = facilities[index] || null;
+        renderFacilities(data, lat, lng);
+        updateSosContext();
+        if (app.selectedFacility) {
+          UI.toast(app.selectedFacility.name + " selected for the SOS simulation.", "warning");
+        }
+      });
+    });
+
+    renderMap(lat, lng, facilities);
+
+    var hint = UI.$("#facilityHint");
+    if (hint && data.fetched_at) {
+      hint.textContent = "Updated " + UI.formatDate(data.fetched_at, true) +
+        " · " + (data.total_found || facilities.length) + " matches within " +
+        (data.radius_km || 3) + " km.";
+    }
+  }
+
+  function renderMap(lat, lng, facilities) {
+    var host = UI.$("#map");
+    if (!host) return;
+
+    if (typeof window.L === "undefined") {
+      host.innerHTML = '<div class="empty" style="height:100%;border:0">' +
+        '<p class="empty__title">Map unavailable</p>' +
+        '<p class="empty__text">Leaflet could not load. The facility list is still available.</p></div>';
+      return;
+    }
+
+    if (!app.map) {
+      app.map = window.L.map(host, { scrollWheelZoom: false }).setView([lat, lng], 14);
+      window.L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+      }).addTo(app.map);
+    } else {
+      app.map.setView([lat, lng], 14);
+    }
+
+    app.markers.forEach(function (marker) { marker.remove(); });
+    app.markers = [];
+
+    var you = window.L.circleMarker([lat, lng], {
+      radius: 7,
+      color: "#328BFF",
+      fillColor: "#328BFF",
+      fillOpacity: 0.9,
+      weight: 3
+    }).addTo(app.map).bindPopup("Your approximate location");
+    app.markers.push(you);
+
+    facilities.forEach(function (facility) {
+      var marker = window.L.marker([facility.lat, facility.lng])
+        .addTo(app.map)
+        .bindPopup(
+          "<strong>" + UI.escapeHtml(facility.name) + "</strong><br>" +
+          UI.escapeHtml(facility.facility_type) + " · " +
+          UI.formatNumber(facility.distance_km, 1) + " km"
+        );
+      app.markers.push(marker);
+    });
+
+    setTimeout(function () { app.map.invalidateSize(); }, 150);
+  }
+
+  /* ======================================================================
+     Emergency simulation
+     ====================================================================== */
+
+  function renderContacts(state) {
+    var contacts = state.contacts || [];
+
+    var list = UI.$("#contactList");
+    if (list) {
+      list.innerHTML = contacts.length
+        ? contacts.map(function (contact) {
+            return (
+              '<div class="contact-row">' +
+                '<span class="contact-row__avatar">' + UI.escapeHtml(UI.initials(contact.name)) + "</span>" +
+                "<div>" +
+                  '<div class="contact-row__name">' + UI.escapeHtml(contact.name || "Unnamed") + "</div>" +
+                  '<div class="contact-row__meta">' + UI.escapeHtml(contact.relation || "—") +
+                    " · " + UI.escapeHtml(contact.phone || "no number") + "</div>" +
+                "</div>" +
+                '<span class="contact-row__status">' + UI.escapeHtml(contact.last_status || "Standby") + "</span>" +
+              "</div>"
+            );
+          }).join("")
+        : UI.emptyState("", "No contacts", "Add emergency contacts in Settings.");
+    }
+
+    var editor = UI.$("#contactsEditor");
+    if (editor) {
+      editor.innerHTML = contacts.map(function (contact) {
+        return (
+          '<div class="card" style="padding:var(--space-4);margin-bottom:var(--space-3)">' +
+            '<div class="row" style="margin-bottom:var(--space-2)">' +
+              '<span class="badge badge--accent">Slot ' + UI.escapeHtml(contact.slot) + "</span>" +
+              '<span class="card__sub" style="margin:0">' + UI.escapeHtml(contact.last_status || "Standby") + "</span>" +
+            "</div>" +
+            '<label class="field" style="margin-bottom:var(--space-2)">' +
+              '<span class="field__label">Name</span>' +
+              '<input class="input" data-contact="' + contact.slot + '" data-field="name" value="' +
+                UI.escapeHtml(contact.name || "") + '">' +
+            "</label>" +
+            '<label class="field" style="margin-bottom:var(--space-2)">' +
+              '<span class="field__label">Relation</span>' +
+              '<input class="input" data-contact="' + contact.slot + '" data-field="relation" value="' +
+                UI.escapeHtml(contact.relation || "") + '">' +
+            "</label>" +
+            '<label class="field" style="margin-bottom:0">' +
+              '<span class="field__label">Phone</span>' +
+              '<input class="input" type="tel" data-contact="' + contact.slot + '" data-field="phone" value="' +
+                UI.escapeHtml(contact.phone || "") + '">' +
+            "</label>" +
+          "</div>"
+        );
+      }).join("");
+    }
+  }
+
+  function updateSosContext() {
+    var host = UI.$("#sosContext");
+    if (!host) return;
+    if (!app.userLocation) {
+      host.className = "alert alert--info";
+      host.innerHTML = '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+        "<span>No location yet. Open <strong>Nearby Care</strong>, run a lookup, then choose <strong>Use for SOS</strong> on a facility.</span>";
+      return;
+    }
+    var locationText = app.userLocation.lat.toFixed(4) + ", " + app.userLocation.lng.toFixed(4);
+    if (!app.selectedFacility) {
+      host.className = "alert alert--warning";
+      host.innerHTML = '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+        "<span>Location: <strong>" + UI.escapeHtml(locationText) + "</strong>. Choose a real nearby facility with <strong>Use for SOS</strong> before recording an alert.</span>";
+      return;
+    }
+    host.className = "alert alert--info";
+    host.innerHTML = '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+      "<span>Location: <strong>" + UI.escapeHtml(locationText) + "</strong> · Facility: <strong>" +
+      UI.escapeHtml(app.selectedFacility.name) + "</strong> (" +
+      UI.formatNumber(app.selectedFacility.distance_km, 1) + " km).</span>";
+  }
+
+  function bindEmergency() {
+    var sos = UI.$("#sosBtn");
+    var cancel = UI.$("#cancelBtn");
+    var copy = UI.$("#copyMsg");
+
+    if (sos) {
+      sos.addEventListener("click", async function () {
+        if (!app.userLocation) {
+          UI.toast("Run a Nearby Care lookup first so your real location can be included.", "error");
+          return;
+        }
+        if (!app.selectedFacility) {
+          UI.toast("Choose one of the real nearby facilities with “Use for SOS” first.", "error");
+          return;
+        }
+        var proceed = window.confirm(
+          "This is a simulation.\n\nNo message will be sent and no ambulance will be dispatched.\n\n" +
+          "Mark all emergency contacts as simulated-dispatch in the local database?"
+        );
+        if (!proceed) return;
+
+        UI.setBusy(sos, true, "Simulating…");
+        try {
+          var result = await Api.emergencyDispatch({
+            reason: "SIMULATED SOS from dashboard",
+            user_lat: app.userLocation.lat,
+            user_lng: app.userLocation.lng,
+            hosp_lat: app.selectedFacility.lat,
+            hosp_lng: app.selectedFacility.lng,
+            hosp_name: app.selectedFacility.name
+          });
+          var preview = UI.$("#msgPreview");
+          if (preview) preview.value = result.message_text || "";
+          var host = UI.$("#dispatchResult");
+          if (host) {
+            host.innerHTML =
+              '<div class="alert alert--warning">' +
+                '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+                "<span><strong>Simulation complete.</strong> " + UI.escapeHtml(result.notice || "") +
+                "<br>Contacts updated: " + (result.dispatched || []).length +
+                " · messages sent: " + (result.message_sent ? "yes" : "no") + "</span>" +
+              "</div>";
+          }
+          UI.toast("Simulated dispatch recorded locally. Nothing was sent.", "warning");
+          await loadState({ silent: true });
+        } catch (error) {
+          UI.toast(error.message, "error");
+        } finally {
+          UI.setBusy(sos, false);
+        }
+      });
+    }
+
+    if (cancel) {
+      cancel.addEventListener("click", async function () {
+        try {
+          await Api.cancelEmergency();
+          UI.toast("Contact statuses reset to standby.", "success");
+          await loadState({ silent: true });
+        } catch (error) {
+          UI.toast(error.message, "error");
+        }
+      });
+    }
+
+    if (copy) {
+      copy.addEventListener("click", async function () {
+        var preview = UI.$("#msgPreview");
+        if (!preview || !preview.value) {
+          UI.toast("Run the simulation first to generate message text.", "warning");
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(preview.value);
+          UI.toast("Message text copied.", "success");
+        } catch (error) {
+          preview.select();
+          UI.toast("Press Ctrl/Cmd + C to copy the selected text.", "warning");
+        }
+      });
+    }
+  }
+
+  /* ======================================================================
+     Settings
+     ====================================================================== */
+
+  function renderSettings(state) {
+    var keyHint = UI.$("#keyHint");
+    if (keyHint) {
+      keyHint.textContent = state.has_api_key
+        ? "A Gemini key is saved. Leave blank to keep it."
+        : "No key saved — real analysis is unavailable until you add one.";
+    }
+
+    var webhook = UI.$("#smsWebhook");
+    if (webhook) webhook.value = state.sms_webhook || "";
+
+    var auto = UI.$("#autoOpenWa");
+    if (auto) auto.checked = Boolean(state.auto_open_wa);
+  }
+
+  function bindSettings() {
+    var form = UI.$("#settingsForm");
+    if (!form) return;
+
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var submit = UI.$("#saveSettings");
+      var contacts = UI.$$("[data-contact]").reduce(function (acc, input) {
+        var slot = Number(input.getAttribute("data-contact"));
+        var field = input.getAttribute("data-field");
+        var entry = acc.filter(function (item) { return item.slot === slot; })[0];
+        if (!entry) {
+          entry = { slot: slot };
+          acc.push(entry);
+        }
+        entry[field] = input.value.trim();
+        return acc;
+      }, []);
+
+      UI.setBusy(submit, true, "Saving…");
+      try {
+        await Api.saveSettings({
+          gemini_key: UI.$("#geminiKey").value,
+          sms_webhook: UI.$("#smsWebhook").value,
+          auto_open_wa: UI.$("#autoOpenWa").checked,
+          contacts: contacts
+        });
+        UI.$("#geminiKey").value = "";
+        UI.toast("Settings saved to the local database.", "success");
+        await loadState({ silent: true });
+      } catch (error) {
+        UI.toast(error.message, "error");
+      } finally {
+        UI.setBusy(submit, false);
+      }
+    });
+  }
+
+  /* ======================================================================
+     Boot
+     ====================================================================== */
+
+  function bindMisc() {
+    var refresh = UI.$("#refreshOverview");
+    if (refresh) {
+      refresh.addEventListener("click", function () {
+        loadState().then(function () { UI.toast("Overview refreshed.", "success"); });
+      });
+    }
+
+    document.addEventListener("nutrisafe:theme", function () {
+      if (app.state && app.view === "overview") renderCharts();
+    });
+  }
+
+  function initEmptyStates() {
+    var scanEmpty = UI.$("#scanEmpty");
+    if (scanEmpty) {
+      scanEmpty.innerHTML = UI.emptyState("", "No analysis yet",
+        "Choose a meal photo and press “Analyse meal”. Results appear here.");
+    }
+
+    var labResult = UI.$("#labResult");
+    if (labResult) {
+      labResult.innerHTML = UI.emptyState("", "No report analysed yet",
+        "Upload a lab report to extract markers and read a summary.");
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    bindNavigation();
+    bindSidebar();
+    bindScan();
+    bindLabs();
+    bindFacilities();
+    bindEmergency();
+    bindSettings();
+    bindMisc();
+    initEmptyStates();
+    loadState();
+  });
+})();

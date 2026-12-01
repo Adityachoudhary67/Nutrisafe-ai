@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Responder View (Demo) — NutriSafe AI</title>
+  <meta name="description" content="Demonstration ambulance telemetry view for NutriSafe AI. Simulated data only.">
+  <meta name="theme-color" content="#07152F">
+  <link rel="icon" href="/static/img/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/static/fonts/plus-jakarta-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/fonts.css">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="preconnect" href="https://unpkg.com" crossorigin>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body class="responder-body">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="container">
+    <header class="responder-header">
+      <a class="brand" href="/" aria-label="NutriSafe AI home">
+        <span class="brand__mark" aria-hidden="true">
+          <svg width="20" height="20"><use href="/static/img/icons.svg#i-logo"></use></svg>
+        </span>
+        <span>NutriSafe <span class="brand__ai">AI</span></span>
+      </a>
+      <span class="badge badge--demo">Simulation only</span>
+      <div class="spacer"></div>
+      <a class="btn btn--subtle btn--sm" href="/dashboard#emergency">Back to dashboard</a>
+      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme" aria-pressed="false">
+        <svg class="icon-sun" width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-sun"></use></svg>
+        <svg class="icon-moon" width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-moon"></use></svg>
+      </button>
+    </header>
+
+    <main id="main">
+      <div style="padding-top:var(--space-6)">
+        <h1 style="font-size:var(--step-3)">Responder telemetry</h1>
+        <p class="lead" style="max-width:60ch">
+          This page shows the position record stored in the local database. It is a demonstration
+          of the interface only — no vehicle is tracked and no emergency service is connected.
+        </p>
+      </div>
+
+      <div class="alert alert--warning" style="margin-top:var(--space-4)">
+        <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>
+        <span>
+          <strong>Demo data.</strong> The marker reflects a row in <code>ambulance_telemetry</code>
+          that you can change from the dashboard. Do not rely on it in an emergency.
+        </span>
+      </div>
+
+      <div class="responder-grid">
+        <div class="card card--flush">
+          <div class="map" id="responderMap" role="img" aria-label="Map showing the simulated responder position"></div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <div class="card__head">
+              <div>
+                <h2 class="card__title">Live readout</h2>
+                <p class="card__sub"><span class="pulse-dot" aria-hidden="true"></span> Refreshes every 5 seconds</p>
+              </div>
+              <span class="badge" id="telemetryState">Loading</span>
+            </div>
+
+            <div class="telemetry-readout">
+              <div class="readout">
+                <span class="readout__label">Status</span>
+                <span class="readout__value" id="tStatus">—</span>
+              </div>
+              <div class="readout">
+                <span class="readout__label">Updated</span>
+                <span class="readout__value" id="tUpdated">—</span>
+              </div>
+              <div class="readout">
+                <span class="readout__label">Latitude</span>
+                <span class="readout__value" id="tLat">—</span>
+              </div>
+              <div class="readout">
+                <span class="readout__label">Longitude</span>
+                <span class="readout__value" id="tLng">—</span>
+              </div>
+            </div>
+
+            <div class="card__foot">
+              <button class="btn btn--subtle btn--sm" type="button" id="refreshTelemetry">
+                <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-refresh"></use></svg>
+                Refresh now
+              </button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card__title">How this is produced</h3>
+            <p style="font-size:var(--step--1);margin-bottom:var(--space-3)">
+              The dashboard emergency panel writes a simulated destination to
+              <code>/api/ambulance-telemetry</code>. This page reads the same row back.
+            </p>
+            <ul style="font-size:var(--step--1);padding-left:1.1rem;margin:0">
+              <li>No GPS hardware is accessed.</li>
+              <li>No third-party service receives the coordinates.</li>
+              <li>Clearing the emergency panel resets the status.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="site-footer" style="margin-top:var(--space-8)">
+      <div class="container" style="padding:0">
+        <div class="site-footer__legal" style="margin-top:0;border-top:0;padding-top:0">
+          <span>NutriSafe AI — educational project.</span>
+          <span>No real dispatch. Call local emergency services in a real emergency.</span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script defer src="/static/js/api.js"></script>
+  <script defer src="/static/js/ui.js"></script>
+  <script defer src="/static/js/responder.js"></script>
+</body>
+</html>

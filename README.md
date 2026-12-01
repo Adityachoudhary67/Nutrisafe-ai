@@ -1,0 +1,406 @@
+# NutriSafe AI
+
+**An AI-assisted clinical intelligence platform for food analysis, laboratory
+report interpretation, medical resource discovery and emergency response.**
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.165-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+NutriSafe AI is a local-first health-insight application built with **FastAPI**,
+**SQLite** and an optional **Gemini 2.5 Flash** integration. It analyses meal
+photos, extracts biomarkers from laboratory reports, finds real nearby medical
+facilities through OpenStreetMap, and demonstrates a clearly labelled emergency
+alert workflow.
+
+Every clinical value shown in the interface comes from the local API or from a
+real external service. The project deliberately **does not fabricate** meals,
+lab markers, hospitals or success messages. When AI is not configured, analysis
+is refused with an explicit `503 ai_unavailable` response instead of returning
+sample data.
+
+> **Not a medical device.** NutriSafe AI does not diagnose, treat, prescribe or
+> dispatch help. In a real emergency, call your local emergency number.
+
+---
+
+## Overview
+
+Most health demos look convincing because they ship hard-coded sample data.
+NutriSafe AI takes the opposite approach: it is honest about what it knows.
+
+- **No key, no analysis.** Food and lab endpoints return a clear error and write
+  nothing.
+- **No facility data, no facility list.** The map shows an explicit unavailable
+  state rather than invented hospitals.
+- **No dispatch service, no dispatch claim.** The SOS flow records a local
+  simulation and says so on every surface.
+
+The result is a small, readable reference application for building
+clinical-intelligence interfaces that do not mislead their users.
+
+---
+
+## Objectives
+
+1. Demonstrate a complete, real-data health workflow with a small Python stack.
+2. Keep all personal health data on the local machine by default.
+3. Integrate external AI and geospatial services only when the user asks for
+   them, and fail visibly when they are unavailable.
+4. Provide a responsive, accessible interface that runs on low-resource devices
+   such as an Android phone running Termux.
+5. Document the architecture, API and operating procedures well enough for
+   another developer to run and extend the project.
+
+---
+
+## Features
+
+| Area | What it does |
+|---|---|
+| **Food intelligence** | Upload a meal photo; Gemini identifies the dish, estimates the portion and returns calories, protein, carbohydrates, fat, iron and fibre, plus a short clinical note. Results are stored locally. |
+| **Lab interpretation** | Upload a report image or PDF; Gemini extracts every biomarker, its value, unit, status and reference range, recommends a specialty and suggests foods linked to the findings. |
+| **Medical network** | Finds real hospitals, clinics and pharmacies within 3 km using OpenStreetMap (Overpass, with a Nominatim fallback), sorted by distance and linked to OSM/Google Maps. |
+| **Emergency SOS** | Requires a real device location and a facility selected from the live lookup, then records a local simulation and updates contact statuses. Nothing is sent. |
+| **Responder view** | Read-only page that displays the single telemetry row. It shows “No telemetry” until a position is posted and never invents movement. |
+| **Contacts and settings** | Five editable contact slots, Gemini key management, webhook field and WhatsApp auto-open preference, all stored in SQLite. |
+| **Real-data dashboards** | `/` and `/dashboard` are bound to the API with loading, empty, success and error states. `/classic` preserves the original UI for rollback. |
+| **Local-first delivery** | Self-hosted fonts, local icon sprite, gzip, cache headers and no third-party origin before first paint on `/`. |
+
+---
+
+## Architecture
+
+```text
+Browser
+  ├─ /              real-data dashboard      (templates/index.html + home.js)
+  ├─ /dashboard     alternate shell          (templates/dashboard.html + app.js)
+  ├─ /responder     telemetry view           (templates/responder.html)
+  └─ /classic       legacy rollback UI       (inline MASTER_UI_HTML)
+        │
+        │  same-origin JSON
+        ▼
+FastAPI (nutrisafeee.py)
+  ├─ /api/state, /api/scan-food, /api/analyze-lab
+  ├─ /api/nearby-medical, /api/emergency-dispatch, /api/cancel-emergency
+  ├─ /api/ambulance-telemetry, /api/save-settings
+  └─ /static/*, gzip, cache headers
+        │
+        ├──▶ SQLite (config, meals, lab_reports, contacts, ambulance_telemetry)
+        ├──▶ Google Gemini 2.5 Flash   (optional, only on upload)
+        └──▶ OpenStreetMap             (Overpass + Nominatim fallback)
+```
+
+The application is a single Uvicorn process with no worker, queue, cache server
+or authentication layer. That is intentional for an educational, local-first
+project. Full component and request-flow details are in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+---
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Backend | Python 3.10+, FastAPI, Starlette, Uvicorn |
+| Validation | Pydantic v2, FastAPI form/body validation |
+| Storage | SQLite via the standard-library `sqlite3` module |
+| AI (optional) | `google-genai`, Gemini 2.5 Flash, JSON response mode |
+| Geospatial | OpenStreetMap Overpass API, Nominatim fallback, haversine distance |
+| Frontend | Server-rendered HTML, vanilla JavaScript, modern CSS |
+| Visualisation | Chart.js (CDN, on demand), Leaflet (CDN, on demand) |
+| Fonts and icons | Self-hosted WOFF2, local SVG sprite |
+| Tests | Python standard-library `unittest` |
+
+No Node.js, bundler, frontend framework or database server is required.
+
+---
+
+## Repository layout
+
+```text
+.
+├── nutrisafeee.py            FastAPI app, SQLite schema, API and page routes
+├── requirements.txt          Runtime dependencies
+├── .env.example              Environment template (placeholders only)
+├── .gitignore                Secrets, databases, backups and caches
+├── LICENSE                   MIT License
+├── README.md                 This file
+├── docs/
+│   ├── ARCHITECTURE.md       Components, request flows and data model
+│   ├── API.md                Endpoint reference with examples
+│   └── SETUP.md              Installation, operation and troubleshooting
+├── templates/
+│   ├── index.html            Real-data dashboard at /
+│   ├── dashboard.html        Alternate dashboard shell
+│   └── responder.html        Telemetry view
+├── static/
+│   ├── css/                  Tokens, base, components, app and font styles
+│   ├── js/                   API client, UI helpers, page controllers, charts
+│   ├── fonts/                Self-hosted WOFF2 files
+│   └── img/                  Icon sprite and local image
+├── tests/
+│   └── test_api.py           Unit tests with a temporary database
+├── REAL_DATA_AUDIT.md        What was fabricated and what replaced it
+└── PERFORMANCE.md            Measured delivery numbers
+```
+
+`nutrisafe_master.db`, `backups/` and `.env` are created or kept locally and are
+excluded from version control.
+
+---
+
+## Getting started
+
+### Termux (Android)
+
+```bash
+pkg update && pkg upgrade
+pkg install python git
+
+git clone https://github.com/Adityachoudhary67/Nutrisafe-ai.git
+cd nutrisafe-ai
+
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+
+# Optional: live Gemini analysis
+python -m pip install "google-genai>=1.0.0"
+```
+
+### Standard Python (Linux, macOS, Windows)
+
+```bash
+git clone https://github.com/Adityachoudhary67/Nutrisafe-ai.git
+cd nutrisafe-ai
+
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+
+# Optional
+python -m pip install "google-genai>=1.0.0"
+```
+
+The full installation and troubleshooting guide is in
+[`docs/SETUP.md`](docs/SETUP.md).
+
+---
+
+## Configuration
+
+Copy the template and edit it locally:
+
+```bash
+cp .env.example .env
+```
+
+`.env` is git-ignored. Existing shell variables take precedence.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GEMINI_API_KEY` | empty | Gemini key for food and lab analysis |
+| `NUTRISAFE_DB` | `nutrisafe_master.db` | SQLite database path |
+| `NUTRISAFE_HOST` | `0.0.0.0` | Bind address for `python nutrisafeee.py` |
+| `NUTRISAFE_PORT` | `8000` | Port for `python nutrisafeee.py` |
+| `NUTRISAFE_CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+
+For a server reachable only from the same device, set
+`NUTRISAFE_HOST=127.0.0.1`.
+
+### Gemini
+
+Live AI requires **both** the `google-genai` package and an API key. Configure
+the key in either place:
+
+1. **Dashboard Settings** — stored in the local SQLite `config` table.
+2. **Environment** — `GEMINI_API_KEY` in `.env` or the shell.
+
+The key resolution order is: request form field → stored key → environment.
+A blank Settings field never erases a stored key.
+
+| Condition | Behaviour |
+|---|---|
+| Package missing or no key | `503 ai_unavailable`; nothing is uploaded, saved or invented |
+| Package and key present | Gemini 2.5 Flash analyses the upload; a complete result is saved locally |
+| Gemini error or incomplete JSON | `502 ai_error` / `ai_incomplete`; nothing is saved |
+
+`GET /api/state` reports `ai_available` and a plain-language `ai_reason`; the
+dashboards use those fields to disable analysis and explain why.
+
+### OpenStreetMap
+
+`GET /api/nearby-medical?lat=&lng=` queries Overpass for hospitals, clinics and
+pharmacies within 3 km. Overpass and Nominatim run concurrently with a 12-second
+deadline; the first useful result wins. Successful results are cached in memory
+for 5 minutes per rounded coordinate, failures for 60 seconds.
+
+If both services fail, the endpoint returns `source: "unavailable"` with an
+empty list, an error and a hint. It never returns placeholder facilities. A
+descriptive `User-Agent` is sent, as required by the OSM usage policy.
+
+---
+
+## Running the server
+
+```bash
+python nutrisafeee.py
+```
+
+Or explicitly:
+
+```bash
+python -m uvicorn nutrisafeee:app --host 127.0.0.1 --port 8000
+```
+
+The first start creates the SQLite schema automatically. No migration or seed
+step is needed.
+
+### Dashboard access
+
+| URL | Purpose |
+|---|---|
+| <http://localhost:8000/> | Real-data dashboard: overview, food, labs, insights, network, SOS, contacts, settings |
+| <http://localhost:8000/dashboard> | Alternate six-section dashboard shell |
+| <http://localhost:8000/responder> | Read-only telemetry view |
+| <http://localhost:8000/classic> | Legacy interface, retained for rollback |
+| <http://localhost:8000/docs> | FastAPI interactive API documentation |
+| <http://localhost:8000/openapi.json> | OpenAPI schema |
+
+The dashboards are responsive: a sidebar on desktop and a bottom navigation bar
+on mobile. Geolocation requires HTTPS or `localhost`.
+
+---
+
+## API documentation
+
+The full endpoint reference — parameters, request bodies, response examples and
+error codes — is in [`docs/API.md`](docs/API.md). The running server also exposes
+FastAPI's generated documentation at `/docs`.
+
+Summary:
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/api/state` | Meals, reports, contacts, telemetry and AI availability |
+| `POST` | `/api/scan-food` | Analyse and save a meal photo |
+| `POST` | `/api/analyze-lab` | Analyse and save a lab report |
+| `GET` | `/api/nearby-medical` | Real facilities near a coordinate |
+| `POST` | `/api/emergency-dispatch` | Record a simulated SOS |
+| `POST` | `/api/cancel-emergency` | Reset statuses to standby |
+| `GET` | `/api/ambulance-telemetry` | Read the telemetry row |
+| `POST` | `/api/ambulance-telemetry` | Upsert the telemetry row |
+| `POST` | `/api/save-settings` | Persist settings and contacts |
+
+Upload limits: 10 MB. Food images: JPEG, PNG, WebP. Lab reports additionally
+accept PDF.
+
+---
+
+## Emergency workflow
+
+The SOS button is a **simulation**, and the interface says so at every step.
+
+1. The user must obtain a real device location from the Medical Network lookup.
+2. The user must select one of the real facilities returned by OpenStreetMap.
+3. The app asks for confirmation and states that nothing will be sent.
+4. `POST /api/emergency-dispatch` updates `contacts.last_status` and the single
+   `ambulance_telemetry` row locally.
+5. The response contains `simulated: true`, `message_sent: false`, the generated
+   message text and the number of contacts updated.
+6. `/responder` reads the same row and labels the position as simulated. With no
+   row it shows “No telemetry”.
+
+No WhatsApp message, SMS, phone call or dispatch request is made. There is no
+integration with emergency services.
+
+---
+
+## Data and privacy
+
+- Meals, reports, contacts, settings and telemetry stay in the local SQLite file.
+- Device coordinates are sent to OpenStreetMap for the facility lookup and are
+  included in the locally generated simulation message.
+- With a Gemini key, uploads are sent to Google for analysis.
+- The Gemini key is stored in **plain text** in SQLite. Use a restricted key,
+  keep the database private and rotate the key if it is exposed.
+- The `sms_webhook` value is returned by `/api/state` for the settings form.
+  Treat it as a secret.
+- There is no authentication. Anyone who can reach the port can read and change
+  the data. Run on `localhost` or a trusted network, or put the app behind an
+  authenticated reverse proxy.
+- `.gitignore` excludes `.env`, `*.db`, `*.sqlite*`, `backups/`, caches and
+  virtual environments.
+
+---
+
+## Testing
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The suite uses a temporary database and stubs network calls, so real data is
+never touched. It covers geometry, Overpass parsing, upload validation,
+AI-unavailable responses, settings persistence, contact upserts, seed cleanup,
+the SOS simulation and facility caching.
+
+Optional live smoke test against a running server:
+
+```bash
+NUTRISAFE_BASE_URL=http://127.0.0.1:8000 python -m unittest discover -s tests -v
+```
+
+---
+
+## Performance
+
+The real-data dashboard is self-contained: self-hosted fonts, a local icon
+sprite, no editor runtime and no Google Fonts. A cold load of `/` transfers
+about **14 KB of gzipped HTML** in six requests, with no third-party origin
+before first paint. Leaflet and Chart.js load only when their sections are
+opened.
+
+Measured before/after numbers and the method are in
+[`PERFORMANCE.md`](PERFORMANCE.md).
+
+---
+
+## Limitations
+
+- Gemini output is checked for required keys but not fully schema-validated.
+- Live analysis cannot run without `google-genai` and a key; the app refuses
+  rather than simulating.
+- CORS defaults to `*` for local development.
+- The Gemini key is stored unencrypted.
+- There is no authentication, multi-user support or audit log.
+- Facility search depends on public OpenStreetMap services and their rate
+  limits.
+- The SOS flow is a local simulation; it does not contact anyone.
+- The project is not clinically validated and must not be used as a medical
+  device.
+
+## Roadmap
+
+- Add optional API authentication and per-user databases.
+- Encrypt or delegate storage of the Gemini key (OS keyring or secret manager).
+- Add database migrations and a documented schema-version table.
+- Add offline map tiles and a cached facility list.
+- Expand automated tests to cover the browser controllers.
+- Add Docker and reverse-proxy examples for small self-hosted deployments.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+## Disclaimer
+
+NutriSafe AI is an educational and portfolio project. It is **not** a medical
+device, does not provide medical advice, and must not be used for diagnosis,
+treatment or emergency response. Always consult a qualified healthcare
+professional. In an emergency, call your local emergency number.

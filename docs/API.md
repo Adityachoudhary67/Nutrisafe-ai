@@ -1,0 +1,580 @@
+# API reference
+
+Base URL for local development: `http://localhost:8000`
+
+The API is same-origin and unauthenticated. All request and response bodies are
+JSON unless noted. Upload endpoints use `multipart/form-data`.
+
+> **Not a medical device.** Analysis endpoints return AI output for education
+> only. The emergency endpoints record a local simulation; nothing is sent to
+> emergency services.
+
+---
+
+## Error format
+
+FastAPI uses two error shapes:
+
+**Application errors** raised with `HTTPException`:
+
+```json
+{
+  "detail": {
+    "code": "ai_unavailable",
+    "message": "Real food analysis is unavailable because ..."
+  }
+}
+```
+
+Some endpoints use a plain string for `detail` (for example telemetry
+validation). Clients should accept either.
+
+**Request-validation errors** (missing or malformed query/form/body fields) use
+the standard FastAPI `422` shape:
+
+```json
+{
+  "detail": [
+    {
+      "type": "missing",
+      "loc": ["query", "lat"],
+      "msg": "Field required",
+      "input": null
+    }
+  ]
+}
+```
+
+| Status | Meaning in this API |
+|---|---|
+| `200` | Success |
+| `400` | Invalid input that passed schema validation (file type, SOS inputs, telemetry range) |
+| `404` | No telemetry row exists |
+| `422` | Missing/malformed required parameter |
+| `500` | Database or template failure |
+| `502` | Gemini failed or returned incomplete JSON |
+| `503` | AI is unavailable (no package or no key) |
+
+---
+
+## Pages
+
+| Method | Path | Returns |
+|---|---|---|
+| `GET` | `/` | Real-data dashboard (`templates/index.html`) |
+| `GET` | `/dashboard` | Alternate six-section dashboard (`templates/dashboard.html`) |
+| `GET` | `/responder` | Read-only telemetry view (`templates/responder.html`) |
+| `GET` | `/classic` | Legacy single-page interface, retained for rollback |
+| `GET` | `/static/*` | CSS, JS, fonts and images |
+
+Static assets are served with `Cache-Control: public, max-age=3600`; fonts and
+images use `max-age=31536000, immutable`. Text responses are gzip-compressed
+when the client sends `Accept-Encoding: gzip`.
+
+---
+
+## `GET /api/state`
+
+Returns the complete read model used by both dashboards.
+
+**Response `200`**
+
+```json
+{
+  "has_api_key": false,
+  "genai_installed": false,
+  "ai_available": false,
+  "ai_reason": "The google-genai package is not installed on this server, so real AI analysis is unavailable. No sample results are generated.",
+  "demo_mode": true,
+  "server_time": "2026-12-01T12:00:00",
+  "sms_webhook": "",
+  "auto_open_wa": true,
+  "meals": [
+    {
+      "timestamp": "2026-12-01 11:30",
+      "dish_name": "Dal tadka with roti",
+      "portion_grams": 240,
+      "calories": 325,
+      "protein_g": 15.4,
+      "carbs_g": 41.2,
+      "fat_g": 8.6,
+      "iron_mg": 5.2,
+      "fiber_g": 8.1,
+      "organ_synergy": "Supports haemoglobin synthesis",
+      "clinical_summary": "Scan complete..."
+    }
+  ],
+  "reports": [
+    {
+      "id": 1,
+      "report_date": "2026-11-30",
+      "metrics": [
+        {
+          "name": "Haemoglobin",
+          "value": 13.2,
+          "unit": "g/dL",
+          "status": "NORMAL",
+          "ref_range": "12-16"
+        }
+      ],
+      "ai_clinical_analysis": "Summary text...",
+      "recommended_specialty": "General Physician",
+      "pathology_code": "general",
+      "recommended_foods": [
+        {
+          "biomarker_target": "Haemoglobin",
+          "foods": "Spinach, lentils",
+          "clinical_reason": "Iron and folate..."
+        }
+      ]
+    }
+  ],
+  "contacts": [
+    {
+      "slot": 1,
+      "name": "Contact name",
+      "relation": "Family",
+      "phone": "+10000000000",
+      "last_status": "Standby"
+    }
+  ],
+  "ambulance": {
+    "lat": 29.86,
+    "lng": 77.89,
+    "status": "Simulated dispatch to ...",
+    "updated_at": "2026-12-01T12:00:00"
+  }
+}
+```
+
+Notes:
+
+- `meals` is limited to the 20 most recent rows, newest first.
+- `reports` is ordered by `report_date` then `id`, oldest first.
+- `ambulance` is `null` when no telemetry row exists.
+- `ai_available` is `true` only when `google-genai` is installed **and** a key
+  longer than 10 characters is stored.
+- `demo_mode` is the inverse of `ai_available`. It means “AI analysis is
+  refused”, not “sample data is shown”.
+- `sms_webhook` is returned in clear text for the settings form. Treat it as a
+  secret.
+
+---
+
+## `POST /api/scan-food`
+
+Analyse a food photo with Gemini and save the result.
+
+**Request** — `multipart/form-data`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `image` | file | yes | JPEG, PNG or WebP; maximum 10 MB |
+| `api_key` | string | no | One-off key; falls back to the stored key, then `GEMINI_API_KEY` |
+
+```bash
+curl -X POST http://localhost:8000/api/scan-food \
+  -F "image=@meal.jpg;type=image/jpeg"
+```
+
+**Response `200`**
+
+```json
+{
+  "dish_name": "Dal tadka with roti",
+  "portion_grams": 240,
+  "calories": 325,
+  "protein_g": 15.4,
+  "carbs_g": 41.2,
+  "fat_g": 8.6,
+  "iron_mg": 5.2,
+  "fiber_g": 8.1,
+  "organ_synergy": "Supports haemoglobin synthesis",
+  "clinical_summary": "Scan complete, Sir. ...",
+  "demo": false,
+  "saved": true
+}
+```
+
+**Errors**
+
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | — (string `detail`) | Unsupported type, empty file, or file larger than 10 MB |
+| `422` | — (FastAPI list) | `image` field missing |
+| `502` | `ai_error` | Gemini request failed |
+| `502` | `ai_incomplete` | Gemini JSON lacked one or more required keys |
+| `500` | `db_error` | The result could not be saved |
+| `503` | `ai_unavailable` | `google-genai` missing or no key configured |
+
+`503` example:
+
+```json
+{
+  "detail": {
+    "code": "ai_unavailable",
+    "message": "Real food analysis is unavailable because no Gemini API key is configured. Add a Gemini API key in Settings and try again. No sample or placeholder nutrition values are generated.",
+    "ai_available": false,
+    "genai_installed": true,
+    "has_api_key": false
+  }
+}
+```
+
+Nothing is written to the database unless a complete, valid result is produced.
+
+---
+
+## `POST /api/analyze-lab`
+
+Extract biomarkers from a lab report with Gemini and save the result.
+
+**Request** — `multipart/form-data`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `report_file` | file | yes | JPEG, PNG, WebP or PDF; maximum 10 MB |
+| `report_date` | string | yes | Stored as supplied, e.g. `2026-11-30` |
+| `api_key` | string | no | One-off key; falls back to the stored key, then `GEMINI_API_KEY` |
+
+```bash
+curl -X POST http://localhost:8000/api/analyze-lab \
+  -F "report_file=@report.pdf;type=application/pdf" \
+  -F "report_date=2026-11-30"
+```
+
+**Response `200`**
+
+```json
+{
+  "metrics": [
+    {
+      "name": "Haemoglobin",
+      "value": 13.2,
+      "unit": "g/dL",
+      "status": "NORMAL",
+      "ref_range": "12-16"
+    }
+  ],
+  "pathology_code": "blood",
+  "recommended_specialty": "Haematologist",
+  "ai_clinical_analysis": "Clinical summary text...",
+  "recommended_foods": [
+    {
+      "biomarker_target": "Haemoglobin",
+      "foods": "Spinach, lentils, dates",
+      "clinical_reason": "Iron and folate support..."
+    }
+  ],
+  "demo": false,
+  "saved": true
+}
+```
+
+**Errors**
+
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | — (string `detail`) | Unsupported type, empty file, or file larger than 10 MB |
+| `422` | — (FastAPI list) | `report_file` or `report_date` missing |
+| `502` | `ai_error` | Gemini request failed |
+| `502` | `ai_incomplete` | Missing keys, or `metrics` missing/empty |
+| `500` | `db_error` | The result could not be saved |
+| `503` | `ai_unavailable` | `google-genai` missing or no key configured |
+
+The most recent report also supplies `required_specialty` and `pathology_code`
+to `/api/nearby-medical`, and is used as context for the next food analysis.
+
+---
+
+## `GET /api/nearby-medical`
+
+Find real hospitals, clinics and pharmacies near a coordinate using
+OpenStreetMap.
+
+**Query parameters**
+
+| Name | Type | Required | Notes |
+|---|---|---|---|
+| `lat` | float | yes | Latitude |
+| `lng` | float | yes | Longitude |
+
+```bash
+curl "http://localhost:8000/api/nearby-medical?lat=29.8543&lng=77.8880"
+```
+
+**Response `200` — live result**
+
+```json
+{
+  "source": "overpass",
+  "source_label": "OpenStreetMap Overpass",
+  "cached": false,
+  "radius_km": 3.0,
+  "fetched_at": "2026-12-01T12:00:00",
+  "required_specialty": "General Physician",
+  "pathology_code": "general",
+  "top_3_matches": [
+    {
+      "name": "District Hospital",
+      "facility_type": "HOSPITAL",
+      "phone": "",
+      "lat": 29.86,
+      "lng": 77.89,
+      "distance_km": 1.2,
+      "address": "",
+      "osm_url": "https://www.openstreetmap.org/node/123",
+      "maps_url": "https://www.google.com/maps?q=29.86,77.89"
+    }
+  ],
+  "total_found": 7
+}
+```
+
+**Response `200` — services unavailable**
+
+```json
+{
+  "source": "unavailable",
+  "source_label": "Unavailable",
+  "cached": false,
+  "radius_km": 3.0,
+  "fetched_at": "2026-12-01T12:00:00",
+  "required_specialty": "General Physician",
+  "pathology_code": "general",
+  "top_3_matches": [],
+  "total_found": 0,
+  "error": "OpenStreetMap lookup failed (RuntimeError).",
+  "hint": "Check your internet connection, then retry. No placeholder facilities are shown."
+}
+```
+
+Notes:
+
+- `source` is `overpass`, `nominatim` or `unavailable`.
+- `top_3_matches` contains at most three facilities, sorted by distance.
+- Successful payloads are cached in memory for 5 minutes per rounded
+  coordinate; failures for 60 seconds. A cache hit sets `cached: true`.
+- This endpoint never returns invented facilities.
+
+---
+
+## `POST /api/emergency-dispatch`
+
+Record a **simulated** emergency alert locally. No message is sent and no
+ambulance is dispatched.
+
+**Request** — `application/json`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `user_lat` | number | yes | Real device latitude |
+| `user_lng` | number | yes | Real device longitude |
+| `hosp_lat` | number | yes | Selected facility latitude |
+| `hosp_lng` | number | yes | Selected facility longitude |
+| `hosp_name` | string | yes | Selected facility name (truncated to 160 chars) |
+| `reason` | string | no | Defaults to `EMERGENCY SOS TRIGGERED` (truncated to 160 chars) |
+
+```bash
+curl -X POST http://localhost:8000/api/emergency-dispatch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_lat": 29.8543,
+    "user_lng": 77.8880,
+    "hosp_lat": 29.86,
+    "hosp_lng": 77.89,
+    "hosp_name": "District Hospital",
+    "reason": "Chest pain"
+  }'
+```
+
+**Response `200`**
+
+```json
+{
+  "ok": true,
+  "simulated": true,
+  "message_sent": false,
+  "message_text": "🚨 NUTRISAFE EMERGENCY ALERT — SIMULATION (Chest pain)\nUser-reported location: https://www.google.com/maps?q=29.8543,77.888\nSelected facility (District Hospital): https://www.google.com/maps?q=29.86,77.89\n⚠️ Local simulation only. No message was sent and no ambulance was dispatched.",
+  "dispatched": [
+    {
+      "slot": 1,
+      "name": "Contact name",
+      "phone": "+10000000000",
+      "status": "Simulated dispatch (12:00:00)"
+    }
+  ],
+  "contacts_configured": 1,
+  "notice": "Simulation only — 1 contact status(es) were updated locally. Nothing was sent over WhatsApp/SMS and no ambulance was dispatched."
+}
+```
+
+**Errors**
+
+| Status | `code` | Cause |
+|---|---|---|
+| `400` | `location_required` | `user_lat`/`user_lng` missing or not numeric |
+| `400` | `facility_required` | `hosp_lat`/`hosp_lng`/`hosp_name` missing or invalid |
+
+Side effects: every contact's `last_status` is updated, and the single
+`ambulance_telemetry` row is upserted with the facility position.
+
+---
+
+## `POST /api/cancel-emergency`
+
+Reset contact statuses and the telemetry status to standby.
+
+**Request** — no body.
+
+**Response `200`**
+
+```json
+{ "ok": true }
+```
+
+Side effects: all contacts get `last_status = "Standby (Confirmed Safe)"`; if a
+telemetry row exists, its status becomes `"Standby"`.
+
+---
+
+## `GET /api/ambulance-telemetry`
+
+Read the single telemetry row displayed by `/responder`.
+
+**Response `200`**
+
+```json
+{
+  "simulated": true,
+  "available": true,
+  "lat": 29.86,
+  "lng": 77.89,
+  "status": "Simulated dispatch to District Hospital",
+  "updated_at": "2026-12-01T12:00:00",
+  "notice": "Positions come from POST /api/ambulance-telemetry. No real dispatch service is connected."
+}
+```
+
+**Response `404`**
+
+```json
+{
+  "detail": {
+    "code": "no_telemetry",
+    "message": "No responder telemetry has been received yet. This page only displays positions posted to POST /api/ambulance-telemetry; it never invents movement."
+  }
+}
+```
+
+---
+
+## `POST /api/ambulance-telemetry`
+
+Upsert the simulated responder position.
+
+**Request** — `application/json`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `lat` | number | yes | −90 to 90 |
+| `lng` | number | yes | −180 to 180 |
+| `status` | string | no | Defaults to `In transit` (truncated to 120 chars) |
+
+```bash
+curl -X POST http://localhost:8000/api/ambulance-telemetry \
+  -H "Content-Type: application/json" \
+  -d '{"lat": 29.86, "lng": 77.89, "status": "In transit"}'
+```
+
+**Response `200`**
+
+```json
+{
+  "ok": true,
+  "simulated": true,
+  "lat": 29.86,
+  "lng": 77.89,
+  "status": "In transit"
+}
+```
+
+**Errors**
+
+| Status | `detail` |
+|---|---|
+| `400` | `"lat and lng are required numbers."` |
+| `400` | `"lat/lng out of range."` |
+
+This endpoint is a simulation hook. It does not contact any dispatch service.
+
+---
+
+## `POST /api/save-settings`
+
+Persist settings and emergency contacts.
+
+**Request** — `application/json`
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `gemini_key` | string | no | Ignored when blank, so an empty field never erases a stored key |
+| `sms_webhook` | string | no | Stored as supplied (trimmed) when the field is present |
+| `auto_open_wa` | boolean | no | Stored as `1`/`0` |
+| `contacts` | array | no | Upsert by `slot`; a slot with blank name **and** blank phone is deleted |
+
+Contact object:
+
+```json
+{
+  "slot": 1,
+  "name": "Contact name",
+  "relation": "Family",
+  "phone": "+10000000000"
+}
+```
+
+```bash
+curl -X POST http://localhost:8000/api/save-settings \
+  -H "Content-Type: application/json" \
+  -d '{
+    "gemini_key": "",
+    "sms_webhook": "",
+    "auto_open_wa": false,
+    "contacts": [
+      {"slot": 1, "name": "Contact name", "relation": "Family", "phone": "+10000000000"}
+    ]
+  }'
+```
+
+**Response `200`**
+
+```json
+{ "ok": true }
+```
+
+Notes:
+
+- Fields are limited to 80 characters (`name`, `relation`) and 40 characters
+  (`phone`); extra contacts are ignored if `slot` is not an integer.
+- `last_status` is preserved for existing contacts and defaults to `Standby`.
+- There is no authentication; anyone who can reach the server can change these
+  values.
+
+---
+
+## CORS and content types
+
+- Default `Access-Control-Allow-Origin: *` for local development. Set
+  `NUTRISAFE_CORS_ORIGINS` to a comma-separated allow-list to restrict it.
+- JSON endpoints accept `application/json`.
+- Upload endpoints require `multipart/form-data`.
+- The API does not require an `Authorization` header.
+
+---
+
+## Related documents
+
+- [`SETUP.md`](SETUP.md) — installation and operation
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — request flows and data model
+- [`../README.md`](../README.md) — project overview

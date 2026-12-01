@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard — NutriSafe AI</title>
+  <meta name="description" content="NutriSafe AI dashboard: meal analysis, lab reports, nearby medical facilities and a clearly labelled emergency simulation.">
+  <meta name="theme-color" content="#07152F">
+  <link rel="icon" href="/static/img/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/static/fonts/plus-jakarta-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/fonts.css">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="preconnect" href="https://unpkg.com" crossorigin>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="app-shell">
+    <!-- ================= Sidebar ================= -->
+    <aside class="app-sidebar" id="sidebar" aria-label="Dashboard navigation">
+      <a class="brand" href="/" aria-label="NutriSafe AI home">
+        <span class="brand__mark" aria-hidden="true">
+          <svg width="20" height="20"><use href="/static/img/icons.svg#i-logo"></use></svg>
+        </span>
+        <span>NutriSafe <span class="brand__ai">AI</span></span>
+      </a>
+
+      <nav class="side-nav" aria-label="Sections">
+        <span class="side-nav__label">Workspace</span>
+        <button type="button" data-view="overview" aria-current="page">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-home"></use></svg> Overview
+        </button>
+        <button type="button" data-view="scan">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-scan"></use></svg> Scan Meal
+        </button>
+        <button type="button" data-view="labs">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-lab"></use></svg> Lab Reports
+        </button>
+        <button type="button" data-view="facilities">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-pin"></use></svg> Nearby Care
+        </button>
+
+        <span class="side-nav__label">Support</span>
+        <button type="button" data-view="emergency">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg> Emergency
+        </button>
+        <button type="button" data-view="settings">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-settings"></use></svg> Settings
+        </button>
+        <a href="/">
+          <svg aria-hidden="true"><use href="/static/img/icons.svg#i-arrow-right"></use></svg> Back to site
+        </a>
+      </nav>
+
+      <div class="sidebar-card">
+        <p><strong id="sidebarModeTitle">Checking mode…</strong></p>
+        <p id="sidebarModeText" style="font-size:0.78rem">Reading the backend configuration.</p>
+        <a class="btn btn--subtle btn--sm btn--block" href="#settings" data-view-link="settings">Manage settings</a>
+      </div>
+    </aside>
+
+    <!-- ================= Main ================= -->
+    <div class="app-main">
+      <header class="app-topbar">
+        <button class="btn btn--icon btn--ghost" type="button" id="sidebarToggle"
+                aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
+          <svg width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-menu"></use></svg>
+        </button>
+
+        <div class="app-topbar__titles">
+          <h1 id="viewTitle">Overview</h1>
+          <p id="viewSubtitle">Your latest nutrition and health records.</p>
+        </div>
+
+        <div class="app-topbar__actions">
+          <span class="status-pill" id="modePill">
+            <span class="badge__dot" aria-hidden="true"></span>
+            <span id="modePillText">Checking…</span>
+          </span>
+          <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme" aria-pressed="false">
+            <svg class="icon-sun" width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-sun"></use></svg>
+            <svg class="icon-moon" width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-moon"></use></svg>
+          </button>
+        </div>
+      </header>
+
+      <main id="main">
+        <!-- ============ Overview ============ -->
+        <section class="view is-active" id="view-overview" aria-labelledby="overviewHeading">
+          <h2 class="sr-only" id="overviewHeading">Overview</h2>
+
+          <div class="stat-grid">
+            <div class="metric">
+              <div class="metric__label">
+                <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-scan"></use></svg>
+                Meals logged
+              </div>
+              <div class="metric__value" id="statMeals">—</div>
+              <div class="metric__hint" id="statMealsHint">From your local database</div>
+            </div>
+            <div class="metric">
+              <div class="metric__label">
+                <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-chart"></use></svg>
+                Average calories
+              </div>
+              <div class="metric__value" id="statCalories">—</div>
+              <div class="metric__hint">Per logged meal</div>
+            </div>
+            <div class="metric">
+              <div class="metric__label">
+                <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-lab"></use></svg>
+                Lab reports
+              </div>
+              <div class="metric__value" id="statReports">—</div>
+              <div class="metric__hint">Stored locally</div>
+            </div>
+            <div class="metric">
+              <div class="metric__label">
+                <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-user"></use></svg>
+                Emergency contacts
+              </div>
+              <div class="metric__value" id="statContacts">—</div>
+              <div class="metric__hint">Simulation only</div>
+            </div>
+          </div>
+
+          <div class="dash-grid">
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Calories logged</h3>
+                  <p class="card__sub">Grouped by day from your meal records</p>
+                </div>
+                <button class="btn btn--subtle btn--sm" type="button" id="refreshOverview">
+                  <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-refresh"></use></svg>
+                  Refresh
+                </button>
+              </div>
+              <div class="chart-box" id="trendWrap">
+                <canvas id="trendCanvas" role="img" aria-label="Bar chart of calories logged per day"></canvas>
+              </div>
+              <div id="trendEmpty" hidden></div>
+            </div>
+
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Macro balance</h3>
+                  <p class="card__sub">Total protein, carbohydrate and fat</p>
+                </div>
+              </div>
+              <div class="chart-box chart-box--sm" id="macroWrap">
+                <canvas id="macroCanvas" role="img" aria-label="Doughnut chart of protein, carbohydrate and fat totals"></canvas>
+              </div>
+              <div id="macroEmpty" hidden></div>
+            </div>
+          </div>
+
+          <div class="dash-grid">
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Recent meals</h3>
+                  <p class="card__sub">Newest first</p>
+                </div>
+                <button class="btn btn--primary btn--sm" type="button" data-view-link="scan">Scan a meal</button>
+              </div>
+              <div id="recentMeals"></div>
+            </div>
+
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Recent reports</h3>
+                  <p class="card__sub">Lab summaries</p>
+                </div>
+                <button class="btn btn--subtle btn--sm" type="button" data-view-link="labs">Upload</button>
+              </div>
+              <div id="recentLabs"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Scan ============ -->
+        <section class="view" id="view-scan" aria-labelledby="scanHeading">
+          <div class="view-head">
+            <div>
+              <h2 id="scanHeading">Food analysis</h2>
+              <p>Upload a meal photo. The backend estimates nutrition and explains the result.</p>
+            </div>
+            <span class="badge badge--info">Gemini-powered</span>
+          </div>
+
+          <div class="alert alert--warning" id="scanModeAlert" style="margin-bottom:var(--space-5)">
+            <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>
+            <span id="scanModeText">Checking whether AI analysis is available…</span>
+          </div>
+
+          <div class="scan-grid">
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Upload a meal photo</h3>
+                  <p class="card__sub">JPEG, PNG or WebP · up to 10 MB</p>
+                </div>
+              </div>
+
+              <form id="scanForm" novalidate>
+                <label class="dropzone" id="scanDrop" for="scanFile">
+                  <svg class="dropzone__icon" width="44" height="44" aria-hidden="true"><use href="/static/img/icons.svg#i-camera"></use></svg>
+                  <span class="dropzone__title">Tap to choose a photo</span>
+                  <span class="dropzone__meta">or drag a file here</span>
+                  <input type="file" id="scanFile" name="image" accept="image/jpeg,image/png,image/webp" required>
+                </label>
+
+                <div id="scanPreview" class="preview" hidden style="margin-top:var(--space-4)">
+                  <img id="scanPreviewImg" alt="Preview of the selected meal photo" loading="lazy">
+                  <div class="preview__meta">
+                    <span id="scanPreviewMeta">—</span>
+                    <button class="btn btn--subtle btn--sm" type="button" id="scanClear">Remove</button>
+                  </div>
+                </div>
+
+                <button class="btn btn--primary btn--block" type="submit" id="scanSubmit" style="margin-top:var(--space-4)" disabled>
+                  <svg width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-sparkles"></use></svg>
+                  Analyse meal
+                </button>
+              </form>
+            </div>
+
+            <div class="card" id="scanResultCard">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Analysis result</h3>
+                  <p class="card__sub" id="scanResultSub">Nothing analysed yet</p>
+                </div>
+                <span class="badge" id="scanResultBadge" hidden></span>
+              </div>
+              <div id="scanEmpty"></div>
+              <div id="scanResult" hidden></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Labs ============ -->
+        <section class="view" id="view-labs" aria-labelledby="labsHeading">
+          <div class="view-head">
+            <div>
+              <h2 id="labsHeading">Lab reports</h2>
+              <p>Upload a report to extract markers and read a plain-language summary.</p>
+            </div>
+            <span class="badge badge--demo">Not a diagnosis</span>
+          </div>
+
+          <div class="alert alert--warning" style="margin-bottom:var(--space-5)">
+            <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>
+            <span>
+              NutriSafe AI does not diagnose disease or recommend treatment. Discuss every result
+              with a qualified healthcare professional.
+            </span>
+          </div>
+
+          <div class="scan-grid">
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Upload a report</h3>
+                  <p class="card__sub">JPEG, PNG, WebP or PDF · up to 10 MB</p>
+                </div>
+              </div>
+
+              <form id="labForm" novalidate>
+                <label class="dropzone" id="labDrop" for="labFile">
+                  <svg class="dropzone__icon" width="44" height="44" aria-hidden="true"><use href="/static/img/icons.svg#i-file"></use></svg>
+                  <span class="dropzone__title">Tap to choose a report</span>
+                  <span class="dropzone__meta">image or PDF</span>
+                  <input type="file" id="labFile" name="report_file" accept="image/jpeg,image/png,image/webp,application/pdf" required>
+                </label>
+
+                <div id="labPreview" class="preview" hidden style="margin-top:var(--space-4)">
+                  <div class="preview__meta">
+                    <span id="labPreviewMeta">—</span>
+                    <button class="btn btn--subtle btn--sm" type="button" id="labClear">Remove</button>
+                  </div>
+                </div>
+
+                <label class="field" style="margin-top:var(--space-4)">
+                  <span class="field__label">Report date</span>
+                  <input class="input" type="date" id="labDate" name="report_date" required>
+                </label>
+
+                <button class="btn btn--primary btn--block" type="submit" id="labSubmit" disabled>
+                  <svg width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-lab"></use></svg>
+                  Analyse report
+                </button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Extracted markers</h3>
+                  <p class="card__sub" id="labResultSub">Nothing analysed yet</p>
+                </div>
+                <span class="badge" id="labResultBadge" hidden></span>
+              </div>
+              <div id="labResult"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:var(--space-5)">
+            <div class="card__head">
+              <div>
+                <h3 class="card__title">Report history</h3>
+                <p class="card__sub">Saved in your local database</p>
+              </div>
+            </div>
+            <div id="labHistory"></div>
+          </div>
+        </section>
+
+        <!-- ============ Facilities ============ -->
+        <section class="view" id="view-facilities" aria-labelledby="facilitiesHeading">
+          <div class="view-head">
+            <div>
+              <h2 id="facilitiesHeading">Nearby medical care</h2>
+              <p>Live results from OpenStreetMap around your current location.</p>
+            </div>
+            <span class="badge" id="facilitySource">Not loaded</span>
+          </div>
+
+          <div class="card" style="margin-bottom:var(--space-5)">
+            <div class="row row--between">
+              <div>
+                <strong>Search radius: 3 km</strong>
+                <p class="card__sub" style="margin:2px 0 0" id="facilityHint">
+                  Your coordinates are used only for this lookup and are not stored.
+                </p>
+              </div>
+              <button class="btn btn--primary" type="button" id="locateBtn">
+                <svg width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-pin"></use></svg>
+                Find facilities near me
+              </button>
+            </div>
+          </div>
+
+          <div class="dash-grid">
+            <div class="card card--flush">
+              <div class="map" id="map" role="img" aria-label="Map of nearby medical facilities"></div>
+            </div>
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Closest matches</h3>
+                  <p class="card__sub">Sorted by straight-line distance</p>
+                </div>
+              </div>
+              <div id="facilityList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Emergency ============ -->
+        <section class="view" id="view-emergency" aria-labelledby="emergencyHeading">
+          <div class="view-head">
+            <div>
+              <h2 id="emergencyHeading">Emergency support</h2>
+              <p>A rehearsal of the alert flow. Nothing is sent and no ambulance is dispatched.</p>
+            </div>
+            <span class="badge badge--demo">Simulation</span>
+          </div>
+
+          <div class="alert alert--danger" style="margin-bottom:var(--space-5)">
+            <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>
+            <span>
+              <strong>In a real emergency, call your local emergency number first.</strong>
+              This screen only updates local statuses so you can see how the flow works.
+            </span>
+          </div>
+
+          <div class="dash-grid">
+            <div class="card emergency-panel">
+              <p style="text-align:center;margin-bottom:var(--space-4)">
+                Pressing this button records a simulated alert in the local database. Your real location and a real nearby facility are required first.
+              </p>
+              <div class="alert alert--info" id="sosContext" style="margin-bottom:var(--space-4)">
+                <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>
+                <span>No location yet. Open <strong>Nearby Care</strong>, run a lookup, then choose <strong>Use for SOS</strong> on a facility.</span>
+              </div>
+              <button class="sos-button" type="button" id="sosBtn" aria-describedby="sosHelp">
+                <svg width="30" height="30" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>
+                SOS
+              </button>
+              <p id="sosHelp" style="text-align:center;margin:var(--space-5) 0 var(--space-3);font-size:var(--step--1)">
+                No WhatsApp message, SMS or call is made.
+              </p>
+              <div class="row" style="justify-content:center">
+                <button class="btn btn--subtle" type="button" id="cancelBtn">Cancel / reset statuses</button>
+                <a class="btn btn--ghost" href="/responder">
+                  <svg width="16" height="16" aria-hidden="true"><use href="/static/img/icons.svg#i-ambulance"></use></svg>
+                  Responder view
+                </a>
+              </div>
+              <div id="dispatchResult" style="margin-top:var(--space-4)"></div>
+            </div>
+
+            <div class="card">
+              <div class="card__head">
+                <div>
+                  <h3 class="card__title">Emergency contacts</h3>
+                  <p class="card__sub">Editable in Settings</p>
+                </div>
+              </div>
+              <div class="contact-grid" id="contactList"></div>
+
+              <div class="card__foot">
+                <label class="field" style="margin:0">
+                  <span class="field__label">Message preview</span>
+                  <textarea class="textarea" id="msgPreview" readonly aria-label="Simulated emergency message preview"></textarea>
+                </label>
+                <button class="btn btn--subtle btn--sm" type="button" id="copyMsg" style="margin-top:var(--space-3)">
+                  Copy message text
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============ Settings ============ -->
+        <section class="view" id="view-settings" aria-labelledby="settingsHeading">
+          <div class="view-head">
+            <div>
+              <h2 id="settingsHeading">Settings</h2>
+              <p>Stored in the local SQLite database on this machine.</p>
+            </div>
+          </div>
+
+          <form id="settingsForm" class="dash-grid" novalidate>
+            <div class="stack">
+              <div class="card">
+                <div class="card__head">
+                  <div>
+                    <h3 class="card__title">AI configuration</h3>
+                    <p class="card__sub">Gemini 2.5 Flash is used when a key is present</p>
+                  </div>
+                </div>
+
+                <label class="field">
+                  <span class="field__label">Gemini API key</span>
+                  <input class="input" type="password" id="geminiKey" name="gemini_key"
+                         autocomplete="off" placeholder="Leave blank to keep the stored key">
+                  <span class="field__hint" id="keyHint">A saved key is never displayed. Leave blank to keep it.</span>
+                </label>
+
+                <label class="field">
+                  <span class="field__label">SMS webhook (optional)</span>
+                  <input class="input" type="url" id="smsWebhook" name="sms_webhook"
+                         placeholder="https://example.com/webhook">
+                  <span class="field__hint">Stored only. NutriSafe AI does not send messages to it.</span>
+                </label>
+
+                <label class="checkbox">
+                  <input type="checkbox" id="autoOpenWa" name="auto_open_wa">
+                  <span>Open WhatsApp automatically when previewing an alert message</span>
+                </label>
+              </div>
+
+              <div class="alert">
+                <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-lock"></use></svg>
+                <span>
+                  Keys are stored in plain text inside the local database file. Use a restricted,
+                  disposable key and never commit the database to version control.
+                </span>
+              </div>
+            </div>
+
+            <div class="stack">
+              <div class="card">
+                <div class="card__head">
+                  <div>
+                    <h3 class="card__title">Emergency contacts</h3>
+                    <p class="card__sub">Five local slots</p>
+                  </div>
+                </div>
+                <div id="contactsEditor"></div>
+              </div>
+
+              <div class="card">
+                <button class="btn btn--primary btn--block" type="submit" id="saveSettings">
+                  <svg width="18" height="18" aria-hidden="true"><use href="/static/img/icons.svg#i-check"></use></svg>
+                  Save settings
+                </button>
+                <p class="card__sub" style="margin-top:var(--space-3);text-align:center">
+                  Changes apply immediately; no restart needed.
+                </p>
+              </div>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ================= Mobile bottom navigation ================= -->
+  <nav class="bottom-nav" aria-label="Quick navigation">
+    <div class="bottom-nav__inner">
+      <button type="button" data-view="overview" aria-current="page">
+        <svg aria-hidden="true"><use href="/static/img/icons.svg#i-home"></use></svg> Home
+      </button>
+      <button type="button" data-view="scan">
+        <svg aria-hidden="true"><use href="/static/img/icons.svg#i-scan"></use></svg> Scan
+      </button>
+      <button type="button" data-view="labs">
+        <svg aria-hidden="true"><use href="/static/img/icons.svg#i-lab"></use></svg> Labs
+      </button>
+      <button type="button" data-view="facilities">
+        <svg aria-hidden="true"><use href="/static/img/icons.svg#i-pin"></use></svg> Care
+      </button>
+      <button type="button" data-view="emergency">
+        <svg aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg> SOS
+      </button>
+    </div>
+  </nav>
+
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script defer src="/static/js/api.js"></script>
+  <script defer src="/static/js/ui.js"></script>
+  <script defer src="/static/js/charts.js"></script>
+  <script defer src="/static/js/app.js"></script>
+</body>
+</html>

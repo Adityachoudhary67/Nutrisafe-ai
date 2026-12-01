@@ -1,0 +1,12 @@
+# NutriSafe AI — core runtime dependencies
+# Installed and verified on Python 3.14 (Termux, Android).
+
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+python-multipart==0.0.34
+
+# Optional: enables real Gemini 2.5 Flash food and lab analysis.
+# Without it, /api/scan-food and /api/analyze-lab return HTTP 503
+# (ai_unavailable) instead of fabricating results.
+# google-genai>=1.0.0

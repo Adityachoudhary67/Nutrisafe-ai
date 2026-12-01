@@ -1,0 +1,165 @@
+/* ==========================================================================
+   NutriSafe AI — design tokens
+   Single source of truth for colour, spacing, type and motion.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Brand palette (from the approved UI specification) */
+  --navy: #07152F;
+  --midnight: #0B1B3A;
+  --blue: #328BFF;
+  --indigo: #5148F5;
+  --lavender: #F0EDFF;
+  --light-blue: #EAF4FF;
+  --white: #FFFFFF;
+  --charcoal: #202A3C;
+  --muted: #78849A;
+
+  /* Semantic surfaces */
+  --bg: #F6F8FC;
+  --bg-alt: #EEF3FB;
+  --surface: #FFFFFF;
+  --surface-2: #F5F8FD;
+  --surface-3: #EAF1FB;
+
+  /* Text */
+  --text: #0B1B3A;
+  --text-soft: #44536F;
+  --text-muted: #78849A;
+  --text-invert: #FFFFFF;
+
+  /* Lines */
+  --border: #E2E8F4;
+  --border-strong: #C8D4E8;
+
+  /* Actions */
+  --primary: #328BFF;
+  --primary-strong: #1E6FDC;
+  --primary-soft: #E6F1FF;
+  --accent: #5148F5;
+  --accent-strong: #3F36E0;
+  --accent-soft: #EFEDFF;
+
+  /* Status */
+  --success: #0E9A6D;
+  --success-soft: #E2F7EF;
+  --warning: #B0701A;
+  --warning-soft: #FDF3E1;
+  --danger: #D24545;
+  --danger-soft: #FDECEC;
+  --info: #2C7BE5;
+  --info-soft: #E7F1FF;
+
+  /* Focus ring */
+  --focus: #5148F5;
+  --focus-ring: 0 0 0 3px rgba(81, 72, 245, 0.35);
+
+  /* Radii */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+  --radius-pill: 999px;
+
+  /* Elevation */
+  --shadow-xs: 0 1px 2px rgba(11, 27, 58, 0.06);
+  --shadow-sm: 0 2px 10px rgba(11, 27, 58, 0.06);
+  --shadow-md: 0 14px 34px -16px rgba(11, 27, 58, 0.22);
+  --shadow-lg: 0 34px 70px -28px rgba(11, 27, 58, 0.3);
+  --shadow-primary: 0 12px 26px -12px rgba(50, 139, 255, 0.65);
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 40px;
+  --space-9: 48px;
+  --space-10: 64px;
+  --space-11: 80px;
+  --space-12: 104px;
+
+  /* Typography */
+  --font-sans: "Plus Jakarta Sans", "Inter", "Manrope", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  --step--1: 0.8125rem;
+  --step-0: 0.9375rem;
+  --step-1: 1.0625rem;
+  --step-2: 1.25rem;
+  --step-3: 1.5rem;
+  --step-4: 1.875rem;
+  --step-5: 2.25rem;
+  --step-6: clamp(2.5rem, 5vw, 3.5rem);
+
+  --leading-tight: 1.15;
+  --leading-snug: 1.35;
+  --leading-normal: 1.65;
+
+  /* Layout */
+  --container: 1180px;
+  --header-h: 68px;
+  --sidebar-w: 256px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 140ms;
+  --dur: 220ms;
+  --dur-slow: 420ms;
+
+  /* Layers */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-nav: 50;
+  --z-modal: 90;
+  --z-toast: 100;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #061024;
+  --bg-alt: #081530;
+  --surface: #0B1B3A;
+  --surface-2: #0F2247;
+  --surface-3: #142B55;
+
+  --text: #EAF1FB;
+  --text-soft: #B7C6E0;
+  --text-muted: #8DA0C0;
+  --text-invert: #07152F;
+
+  --border: #1C2C4C;
+  --border-strong: #2A3E66;
+
+  --primary: #4C9BFF;
+  --primary-strong: #79B6FF;
+  --primary-soft: #102A4F;
+  --accent: #7A72FF;
+  --accent-strong: #9A94FF;
+  --accent-soft: #1B1B4A;
+
+  --success: #35C79A;
+  --success-soft: #0C2E27;
+  --warning: #E0A445;
+  --warning-soft: #33260F;
+  --danger: #FF7B7B;
+  --danger-soft: #351A1C;
+  --info: #6FAEFF;
+  --info-soft: #102A4F;
+
+  --focus: #9A94FF;
+  --focus-ring: 0 0 0 3px rgba(154, 148, 255, 0.4);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 16px 38px -18px rgba(0, 0, 0, 0.75);
+  --shadow-lg: 0 38px 80px -32px rgba(0, 0, 0, 0.85);
+  --shadow-primary: 0 14px 30px -14px rgba(50, 139, 255, 0.55);
+}

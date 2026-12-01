@@ -1,0 +1,48 @@
+# ---------------------------------------------------------------------------
+# NutriSafe AI — files that must never be published
+# ---------------------------------------------------------------------------
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.keystore
+
+# SQLite databases (personal data and, optionally, a Gemini API key)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+nutrisafe_master.db
+
+# Private backups and pre-change copies
+backups/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
