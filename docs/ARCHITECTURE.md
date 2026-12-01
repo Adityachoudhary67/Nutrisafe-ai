@@ -15,8 +15,9 @@ NutriSafe AI is a **single-process, local-first web application**. One FastAPI
 process serves the HTML pages, the JSON API and the static assets. State lives
 in a SQLite file on the same machine. The only outbound network calls are:
 
-1. **Google Gemini** — only when a key is configured and a user uploads a food
-   photo or lab report.
+1. **The configured AI provider** (Google Gemini by default, DeepSeek when
+   `NUTRISAFE_AI_PROVIDER=deepseek`) — only when a key is configured and a user
+   uploads a food photo or lab report, or asks to verify the connection.
 2. **OpenStreetMap** (Overpass, with a Nominatim fallback) — only when a user
    asks for nearby medical facilities.
 3. **CDNs** — Chart.js and Leaflet, loaded on demand by the dashboard. The
@@ -37,7 +38,7 @@ in a SQLite file on the same machine. The only outbound network calls are:
                             │                           │
               ┌─────────────▼─────────────┐   ┌─────────▼─────────────┐
               │  SQLite (nutrisafe_*.db)  │   │  External services    │
-              │  config · meals · labs    │   │  Gemini (optional)    │
+              │  config · meals · labs    │   │  Gemini / DeepSeek    │
               │  contacts · telemetry     │   │  Overpass/Nominatim   │
               └───────────────────────────┘   └───────────────────────┘
 ```
@@ -57,8 +58,10 @@ A single module that contains:
 | Area | Responsibility |
 |---|---|
 | Configuration | `.env` loader, environment overrides, paths, upload limits, CORS origins |
-| Database | schema creation, one-time removal of untouched seed rows, connection helpers |
-| AI analysis | Gemini food-photo and lab-report analysis, JSON validation, persistence |
+| Database | schema creation, additive column migration, one-time removal of untouched seed rows, connection helpers |
+| Schemas | Pydantic request/response models for food and lab analysis, upload content sniffing |
+| AI analysis | calls `ai_providers`, validates the returned JSON, scrubs PII, persists the result |
+| Error handling | central handlers for `AIError`, `HTTPException` and unexpected exceptions |
 | Geo lookup | Overpass query, Nominatim fallback, concurrent race with a deadline, in-memory cache |
 | Emergency simulation | local contact status updates and telemetry upsert; nothing is sent |
 | Pages | `/`, `/dashboard`, `/responder` served from `templates/`; `/classic` served from an inline legacy string |
@@ -67,11 +70,33 @@ A single module that contains:
 Key startup behaviour:
 
 1. `.env` is read (if present) without overwriting existing environment variables.
-2. `init_db()` creates the schema with `CREATE TABLE IF NOT EXISTS` and inserts
-   a single `config` row if the table is empty.
+2. `init_db()` creates the schema with `CREATE TABLE IF NOT EXISTS`, inserts
+   a single `config` row if the table is empty, and **adds** any columns added
+   since the schema was first created (`meals.analysis_json`,
+   `meals.confidence`, `lab_reports.analysis_json`, `lab_reports.confidence`).
+   Existing rows are never dropped or rewritten.
 3. `clear_seed_placeholders()` removes the old, untouched demo contacts and
    telemetry row once. Edited or user-created rows are never removed.
-4. The app mounts `/static` and registers the API routes.
+4. The app mounts `/static` and registers the API routes and exception
+   handlers.
+
+### 2.1b `ai_providers.py`
+
+The single place where provider knowledge lives. Routes never import the
+provider SDK directly.
+
+| Area | Responsibility |
+|---|---|
+| Configuration | `NUTRISAFE_AI_PROVIDER`, `GEMINI_MODEL`, `GEMINI_API_MODE`, timeouts, attempt count, total budget |
+| Credentials | key resolution helpers; no key is ever returned to a client or written to a log |
+| Transport | Gemini `generate_content`, opt-in Google Interactions API, DeepSeek chat completions |
+| Errors | `AIError` with HTTP status, stable `code`, `retryable`, provider, model and hint |
+| Classification | maps status/body/exception → `invalid_api_key`, `model_unavailable`, `quota_exceeded`, `upstream_unavailable`, `content_blocked`, `ai_timeout`, `ai_network` |
+| JSON | `parse_json()` tolerates fenced and prose-wrapped output; unusable output raises instead of guessing |
+| Probing | `verify_key()` and `probe()` (free metadata call, cached by the route) |
+
+Rules enforced here: no silent model substitution, no retry on a permanent
+error, no invented content when a provider fails.
 
 ### 2.2 SQLite
 
@@ -87,10 +112,10 @@ origin.
 
 | Module | Used by | Responsibility |
 |---|---|---|
-| `static/js/api.js` | `/`, `/dashboard` | `fetch` wrapper: 25 s default timeout, JSON parsing, readable errors, in-flight GET de-duplication |
-| `static/js/ui.js` | `/`, `/dashboard` | DOM helpers, HTML escaping, number/date formatting, toasts, theme |
-| `static/js/home.js` | `/` | Controller for the real-data dashboard |
-| `static/js/app.js` | `/dashboard` | Controller for the alternate six-section shell |
+| `static/js/api.js` | `/`, `/dashboard` | `fetch` wrapper: JSON parsing, readable errors, in-flight GET de-duplication, per-endpoint timeouts (90 s scan, 120 s lab), `aiStatus()` |
+| `static/js/ui.js` | `/`, `/dashboard` | DOM helpers, HTML escaping, number/date formatting, toasts, theme, `describeApiError()` and `renderError()` with a Retry button |
+| `static/js/home.js` | `/` | Controller for the real-data dashboard, including in-flight guards and retry handlers |
+| `static/js/app.js` | `/dashboard` | Controller for the alternate six-section shell, including in-flight guards and retry handlers |
 | `static/js/charts.js` | `/dashboard` | Chart.js wrappers; plots only values returned by the API |
 | `static/js/responder.js` | `/responder` | Polls telemetry; shows a neutral map until a position exists |
 | `static/js/landing.js` | none | Legacy helper, no longer loaded by any page |
@@ -107,26 +132,32 @@ retained for rollback; it is not the supported dashboard.
 
 ```text
 Browser ──multipart image──▶ FastAPI
-                              ├─ validate content type + 10 MB limit
+                              ├─ read upload: type, 10 MB limit
                               ├─ resolve key (request → DB → env)
-                              ├─ if no key or google-genai missing → 503 ai_unavailable
-                              ├─ Gemini 2.5 Flash (JSON response mode)
-                              ├─ validate required keys
-                              ├─ INSERT INTO meals
-                              └─ 200 {dish_name, macros, summary, saved: true}
+                              ├─ if no key or provider package missing → 503 ai_unavailable
+                              ├─ magic-byte check of the actual bytes → 400 invalid_file
+                              ├─ ai_providers.generate_json (deadline budget + retries)
+                              ├─ validate the 7 required keys → 502 ai_incomplete
+                              ├─ empty food_items → 422 food_not_identified
+                              ├─ INSERT INTO meals (+ analysis_json, confidence)
+                              └─ 200 honest schema + derived aliases, saved: true
 ```
 
-Nothing is written before a complete, valid Gemini response exists. A missing
-key, missing package, Gemini error, or incomplete JSON produces an explicit
-error and leaves the database unchanged.
+Nothing is written before a complete, valid provider response exists. A missing
+key, missing package, invalid key, missing model, quota, provider outage,
+timeout or incomplete JSON produces a structured error and leaves the database
+unchanged. The browser shows the error with a **Retry** button whenever the
+error is marked `retryable`.
 
 ### 3.2 Lab report analysis — `POST /api/analyze-lab`
 
-Same shape as food analysis. The upload may be JPEG, PNG, WebP or PDF. Gemini
-returns `metrics[]`, `pathology_code`, `recommended_specialty`,
-`ai_clinical_analysis` and `recommended_foods[]`. The metrics and foods arrays
-are stored as JSON text in `lab_reports`; the dashboard parses them back into
-objects.
+Same shape as food analysis. The upload may be JPEG, PNG, WebP or PDF. The
+provider returns `metrics[]`, `pathology_code`, `recommended_specialty`,
+`ai_clinical_analysis`, `report_summary`, `recommended_foods[]` and
+`confidence`. `out_of_range` is derived from `status`, not trusted from the
+model. Stored text passes through `scrub_pii()` first. The metrics and foods
+arrays are stored as JSON text in `lab_reports`; the dashboard parses them back
+into objects.
 
 The most recent report supplies the `required_specialty` and `pathology_code`
 shown on the Medical Network page, and is also passed to the food-analysis
@@ -168,31 +199,37 @@ returns `404 no_telemetry` and the page shows “No telemetry”.
 ### 3.5 State and settings
 
 `GET /api/state` is the read model for both dashboards: configuration flags,
-the last 20 meals, all lab reports, all contacts and the telemetry row.
+the AI block (provider, model, timeouts), the last 20 meals, all lab reports,
+all contacts and the telemetry row.
 `POST /api/save-settings` is the write model: it updates the key only when a
 non-blank key is supplied, upserts contact slots, and deletes a slot when both
 name and phone are cleared. `POST /api/reset-api-key` clears the database copy
-of the Gemini key; an environment key is left to the server operator.
-`POST /api/verify-api-key` performs a minimal Gemini call so the dashboard can
-show whether Google accepts the key; it never stores a key on its own.
+of the provider key; an environment key is left to the server operator.
+`POST /api/verify-api-key` asks the provider whether the key and the configured
+model are usable; it never stores a key on its own.
+`GET /api/ai-status` reports the effective AI configuration and, with
+`?probe=true`, runs the same check with a TTL cache so repeated refreshes cost
+nothing.
 `GET /health` is a dependency-free liveness probe for hosting platforms.
 
 ---
 
 ## 4. Data model
 
-Schema (unchanged from the original application):
+Schema (the original tables, plus additive columns):
 
 ```sql
 config(id INTEGER PRIMARY KEY, gemini_key TEXT, sms_webhook TEXT, auto_open_wa INTEGER)
 
 meals(id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, dish_name TEXT,
       portion_grams REAL, calories REAL, protein_g REAL, carbs_g REAL, fat_g REAL,
-      iron_mg REAL, fiber_g REAL, organ_synergy TEXT, clinical_summary TEXT)
+      iron_mg REAL, fiber_g REAL, organ_synergy TEXT, clinical_summary TEXT,
+      analysis_json TEXT, confidence REAL)          -- added, nullable
 
 lab_reports(id INTEGER PRIMARY KEY AUTOINCREMENT, report_date TEXT, metrics_json TEXT,
             ai_clinical_analysis TEXT, recommended_specialty TEXT, pathology_code TEXT,
-            recommended_foods_json TEXT)
+            recommended_foods_json TEXT,
+            analysis_json TEXT, confidence REAL)    -- added, nullable
 
 contacts(slot INTEGER PRIMARY KEY, name TEXT, relation TEXT, phone TEXT, last_status TEXT)
 
@@ -204,19 +241,37 @@ Notes:
 - `config` and `ambulance_telemetry` are single-row tables (`id = 1`).
 - `metrics_json` and `recommended_foods_json` are JSON-encoded text columns.
 - `contacts.slot` is the stable key used by the settings upsert.
-- The schema is created with `IF NOT EXISTS`; there are no migrations.
+- Tables are created with `IF NOT EXISTS`. Column additions are **additive and
+  non-destructive**: `init_db()` adds `meals.analysis_json`,
+  `meals.confidence`, `lab_reports.analysis_json` and `lab_reports.confidence`
+  when they are missing and never drops or rewrites existing rows, so running
+  the app against an older database preserves every record.
 
 ---
 
 ## 5. External integrations
 
-### Gemini (key required)
+### AI provider (key required)
 
-- Package: `google-genai` (installed by `requirements.txt`).
-- Model: `gemini-2.5-flash`, JSON response MIME type.
-- Key resolution order: request form field → `config.gemini_key` → `GEMINI_API_KEY`.
-- When unavailable, the API returns HTTP 503 `ai_unavailable`; no sample data.
-- Uploads are sent to Google only when the user explicitly runs an analysis.
+- One module owns this: `ai_providers.py`. Routes never call the SDK.
+- Default: `gemini-3.8-flash` through `google-genai`, JSON output. Override
+  with `GEMINI_MODEL`; `GEMINI_API_MODE=interactions` switches to Google's
+  recommended Interactions API.
+- Optional: `NUTRISAFE_AI_PROVIDER=deepseek` uses DeepSeek Chat. DeepSeek is
+  text-only by default, so uploads are refused with `provider_no_vision`
+  instead of being sent to a model that cannot read them.
+- Key resolution order: request form field → `config.gemini_key` →
+  `GEMINI_API_KEY` (or `DEEPSEEK_API_KEY`).
+- Every attempt has a per-request timeout (`GEMINI_TIMEOUT_SECONDS`, default
+  45 s) and transient errors are retried up to `GEMINI_MAX_ATTEMPTS` (default
+  3). The whole request is capped by `NUTRISAFE_AI_BUDGET_SECONDS` (default
+  70 s), which must stay below the browser timeout so the client always
+  receives JSON.
+- When unavailable, the API returns a structured error (`503 ai_unavailable`,
+  `401 invalid_api_key`, `404 model_unavailable`, `429 quota_exceeded`, …);
+  no sample data, and no silent substitution of a different model.
+- Uploads are sent to the provider only when the user explicitly runs an
+  analysis (or asks for a connection check).
 
 ### OpenStreetMap
 
@@ -240,9 +295,17 @@ Notes:
 
 | Failure | Behaviour |
 |---|---|
-| `google-genai` missing | 503 `ai_unavailable`; Analyse buttons disabled; reason shown in the UI |
-| No Gemini key | 503 `ai_unavailable`; nothing saved |
-| Gemini error / bad JSON | 502 `ai_error` or `ai_incomplete`; nothing saved |
+| Provider package missing | 503 `ai_unavailable`; Analyse buttons disabled; reason shown in the UI |
+| No key configured | 503 `ai_unavailable`; nothing saved |
+| Key rejected by the provider | 401 `invalid_api_key`; nothing saved |
+| `GEMINI_MODEL` not available to this key | 404 `model_unavailable`, naming the model; no substitution |
+| Provider rate limit / daily quota | 429 `quota_exceeded` with the provider's reset hint; retried only if transient |
+| Provider 5xx / overload | retried up to `GEMINI_MAX_ATTEMPTS`, then 502 `upstream_unavailable` |
+| Deadline or network timeout | 504 `ai_timeout` / 502 `ai_network`; retryable in the UI |
+| Model returns unusable JSON | 502 `ai_invalid_response` / `ai_incomplete`; discarded, nothing saved |
+| Model honestly cannot read the upload | 422 `food_not_identified` / `no_readable_results`; nothing saved |
+| File type or magic bytes wrong | 400 `invalid_file`; the provider is never called |
+| Browser gives up first | prevented: the API budget is below the client timeout |
 | Database write error | 500 `db_error`; the analysis result is not silently claimed as saved |
 | Overpass and Nominatim both fail | `source: "unavailable"`, empty list, error + hint; no placeholders |
 | Telemetry row absent | 404 `no_telemetry`; responder shows an empty state |
@@ -262,20 +325,29 @@ integration. That is a core design rule, not a fallback.
   telemetry or accounts are used.
 - **No authentication.** Anyone who can reach the port can read and write the
   local data. Run it on `127.0.0.1` or a trusted network only.
-- **CORS is open by default** (`*`) for local development. Set
-  `NUTRISAFE_CORS_ORIGINS` to a comma-separated allow-list when exposing the
-  server.
+- **CORS is same-origin by default.** No CORS middleware is installed unless
+  `NUTRISAFE_CORS_ORIGINS` is set to a comma-separated allow-list, so a page on
+  another origin cannot read API responses with the user's cookies.
 - **AI endpoints are rate-limited per client IP** (default 20 requests per
   minute, `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE`; `0` disables). The counter is
-  in memory and per process. This protects the server-side Gemini key from
+  in memory and per process. This protects the server-side provider key from
   casual quota abuse, not from a determined attacker.
-- **The Gemini key is stored in plain text** in SQLite (or supplied through the
+- **Provider keys are stored in plain text** in SQLite (or supplied through the
   environment). Use a restricted key, keep the database private, and rotate the
-  key if the file is exposed.
+  key if the file is exposed. Keys never appear in responses, logs or error
+  messages; `ai_providers.redact()` strips them as a second line of defence.
 - **The `sms_webhook` value is returned by `/api/state`** so the settings form
   can display it. Treat it as a secret and do not expose the server publicly.
-- **Uploads are validated** by declared content type and a 10 MB limit before
-  any analysis. There is no antivirus scanning.
+- **Uploads are validated** three ways before any provider call: declared
+  content type, a 10 MB limit, and magic-byte inspection of the actual bytes
+  (so a renamed executable cannot be uploaded as a PNG or PDF). Files are
+  handled in memory; no temporary file is written to disk. There is no
+  antivirus scanning.
+- **Lab text is scrubbed of PII** (`scrub_pii()`) before it is stored or
+  returned: patient-name labels, dates of birth, record numbers, e-mail
+  addresses and phone numbers. Reported test values are preserved exactly.
+- **Logs** contain the provider, model, error code and retry counts. Keys,
+  uploaded content and lab values are never logged.
 - **No TLS.** Put a reverse proxy in front of the app if it must be reached
   over an untrusted network.
 - **No real emergency dispatch.** The SOS flow writes local rows only.

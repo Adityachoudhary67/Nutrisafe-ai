@@ -4,6 +4,7 @@ import json
 import math
 import time
 import queue
+import logging
 import sqlite3
 import hashlib
 import threading
@@ -17,13 +18,20 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
-try:
-    from google import genai
-    from google.genai import types
-    GENAI_INSTALLED = True
-except ImportError:
-    GENAI_INSTALLED = False
+# The provider layer owns model IDs, credentials, timeouts and retries.
+import ai_providers as ai
+
+# Structured logging. Nothing that reaches a log line may contain an API key
+# or medical data, so callers log error *codes* only (see log_ai_failure).
+logging.basicConfig(
+    level=os.getenv("NUTRISAFE_LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("nutrisafe")
+
+GENAI_INSTALLED = ai.GENAI_INSTALLED
 
 
 def load_dotenv(path: str | None = None) -> None:
@@ -55,11 +63,14 @@ def load_dotenv(path: str | None = None) -> None:
 
 load_dotenv()
 
+# Same-origin by default: the dashboard is served by this process, so no other
+# origin needs to call the API. Set NUTRISAFE_CORS_ORIGINS to a comma-separated
+# list (or a literal "*") only when a separate front end really exists.
 CORS_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("NUTRISAFE_CORS_ORIGINS", "*").split(",")
+    for origin in os.getenv("NUTRISAFE_CORS_ORIGINS", "").split(",")
     if origin.strip()
-] or ["*"]
+]
 
 
 def env_int(name: str, default: int) -> int:
@@ -93,14 +104,71 @@ def rate_limit_exceeded(client_host: str, now: float | None = None) -> bool:
     return count > AI_RATE_LIMIT_PER_MINUTE
 
 
-app = FastAPI(title="NutriSafe Master Clinical AI Suite")
+# Cached "does this key + model actually work" probes. A dashboard that
+# refreshes every few seconds must not turn into a provider health check.
+PROBE_TTL_SECONDS = max(0, env_int("NUTRISAFE_AI_PROBE_TTL_SECONDS", 120))
+_PROBE_CACHE: dict[str, dict] = {}
+_PROBE_LOCK = threading.Lock()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_methods=["*"],
-    allow_headers=["*"],
+
+app = FastAPI(
+    title="NutriSafe Master Clinical AI Suite",
+    description=(
+        "Food and lab-report analysis backed by a configurable AI provider. "
+        "Every response states whether it came from live AI; no sample data "
+        "is ever generated."
+    ),
+    version="2.0.0",
 )
+
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+        max_age=600,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Central error handling: every failure reaches the client as
+# {"detail": {"code", "message", ...}} so the front end can branch on a stable
+# code instead of matching prose, and so no stack trace or key can leak.
+# ---------------------------------------------------------------------------
+ERROR_RESPONSE = "application/json"
+
+
+@app.exception_handler(ai.AIError)
+async def handle_ai_error(request, exc: ai.AIError):
+    """Any provider failure that escapes a route still gets a clean body."""
+    log_ai_failure(request.url.path, exc)
+    return JSONResponse(status_code=exc.http_status, content={"detail": exc.as_detail()})
+
+
+@app.exception_handler(HTTPException)
+async def handle_http_error(request, exc: HTTPException):
+    """Normalise string details into the same structured shape."""
+    if isinstance(exc.detail, dict):
+        detail = exc.detail
+    else:
+        detail = {"code": "error", "message": str(exc.detail)}
+    return JSONResponse(status_code=exc.status_code, content={"detail": detail})
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(request, exc: Exception):
+    """Last resort: log the class only, return a generic retryable 500."""
+    log.exception("unhandled error on %s %s: %s",
+                  request.method, request.url.path, type(exc).__name__)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": {
+            "code": "internal_error",
+            "message": "The server hit an unexpected error. Nothing was saved; please retry.",
+            "retryable": True,
+        }},
+    )
 
 
 @app.middleware("http")
@@ -268,6 +336,215 @@ async def read_upload(file: UploadFile, allowed: set, label: str) -> bytes:
         )
     return data
 
+
+# ---------------------------------------------------------------------------
+# Content (magic byte) validation.
+#
+# The declared Content-Type is attacker-controlled, so the first bytes are
+# checked before anything is sent to the provider. This runs *after* the AI
+# availability gate: with no provider configured the honest answer is 503
+# (analysis cannot run at all), and only then does the shape of the file
+# matter.
+# ---------------------------------------------------------------------------
+_SIGNATURES = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/webp": (b"RIFF",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "application/pdf": (b"%PDF-",),
+}
+
+
+def content_problem(data: bytes, content_type: str) -> str:
+    """Return a human explanation when bytes do not match the declared type."""
+    signatures = _SIGNATURES.get((content_type or "").lower())
+    if not signatures:
+        return ""
+    if len(data) < max(len(sig) for sig in signatures):
+        return "the file is too small to be a real upload of that type"
+    if not any(data.startswith(sig) for sig in signatures):
+        return f"the file contents are not a valid {content_type}"
+    if content_type == "image/webp" and data[8:12] != b"WEBP":
+        return "the file contents are not a valid image/webp"
+    return ""
+
+
+# =====================================================================
+# 1a. RESPONSE SCHEMAS (documented at /docs, enforced on the way out)
+# =====================================================================
+class FoodItem(BaseModel):
+    """One dish identified in the photo."""
+
+    name: str = Field(description="Name of the identified food item")
+    portion_grams: float | None = Field(
+        default=None, ge=0, le=5000, description="Estimated weight, never exact"
+    )
+
+
+class Macronutrients(BaseModel):
+    protein_g: float = Field(ge=0, le=300)
+    carbohydrates_g: float = Field(ge=0, le=1500)
+    fat_g: float = Field(ge=0, le=500)
+    fiber_g: float = Field(ge=0, le=200)
+
+
+class FoodAnalysis(BaseModel):
+    """The honest food contract: everything is an estimate with a confidence.
+
+    All seven keys are required. A response missing one is treated as an
+    unusable model reply (502 + retry) rather than silently padded with
+    defaults, because a default would be an invented value.
+    """
+
+    food_items: list[FoodItem] = Field(min_length=1)
+    estimated_calories: float = Field(ge=0, le=12000)
+    macronutrients: Macronutrients
+    ingredients: list[str]
+    nutritional_summary: str
+    recommendations: list[str]
+    confidence: float = Field(ge=0, le=1, description="0 = no confidence, 1 = certain")
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _accept_percentage(cls, value):
+        # Some models answer 0-100 even when asked for 0-1.
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("confidence must be a number between 0 and 1")
+        if number > 1 and number <= 100:
+            number = number / 100.0
+        return max(0.0, min(1.0, number))
+
+    @field_validator("food_items", mode="before")
+    @classmethod
+    def _drop_empty_items(cls, items):
+        if not isinstance(items, list):
+            return items
+        return [i for i in items if isinstance(i, dict) and str(i.get("name") or "").strip()]
+
+    @field_validator("ingredients", "recommendations", mode="before")
+    @classmethod
+    def _clean_list(cls, values):
+        """Keep only usable strings, bounded so one runaway item cannot bloat a row."""
+        if not isinstance(values, list):
+            raise ValueError("must be a list of strings")
+        cleaned = [str(v).strip() for v in values if str(v or "").strip()]
+        return cleaned[:40]
+
+    @field_validator("nutritional_summary", mode="before")
+    @classmethod
+    def _as_text(cls, value):
+        return str(value or "").strip()
+
+
+class LabMetric(BaseModel):
+    """A single test exactly as printed on the report."""
+
+    name: str = Field(min_length=1, max_length=200)
+    value: str = Field(min_length=1, max_length=120)
+    unit: str = Field(default="", max_length=80)
+    ref_range: str = Field(default="", max_length=120)
+    status: str = Field(default="UNKNOWN", max_length=40)
+    out_of_range: bool = False
+
+    @field_validator("value", "ref_range", mode="before")
+    @classmethod
+    def _keep_reported_text(cls, value):
+        """Preserve the printed value; never recompute or reformat it."""
+        if value is None:
+            return ""
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        return str(value)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalise_status(cls, value):
+        text = str(value or "UNKNOWN").strip().upper()
+        for known in ("NORMAL", "HIGH", "LOW", "BORDERLINE", "UNKNOWN"):
+            if known in text:
+                return known
+        return text[:40] or "UNKNOWN"
+
+
+class RecommendedFood(BaseModel):
+    biomarker_target: str = Field(default="General", max_length=200)
+    foods: str = Field(default="", max_length=600)
+    clinical_reason: str = Field(default="", max_length=600)
+
+
+class LabAnalysis(BaseModel):
+    """Lab contract: only printed facts, plus a plain-language explanation."""
+
+    metrics: list[LabMetric] = Field(min_length=1)
+    pathology_code: str = Field(default="GENERAL", max_length=80)
+    recommended_specialty: str = Field(default="General", max_length=120)
+    ai_clinical_analysis: str
+    recommended_foods: list[RecommendedFood]
+    report_summary: str = ""
+    confidence: float | None = Field(default=None, ge=0, le=1)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _accept_percentage(cls, value):
+        if value is None or value == "":
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number > 1 and number <= 100:
+            number = number / 100.0
+        return max(0.0, min(1.0, number))
+
+    @field_validator("ai_clinical_analysis", "report_summary", mode="before")
+    @classmethod
+    def _as_text(cls, value):
+        return str(value or "").strip()
+
+    @field_validator("recommended_foods", mode="before")
+    @classmethod
+    def _clean_foods(cls, values):
+        if not isinstance(values, list):
+            return []
+        return [v for v in values if isinstance(v, dict)][:12]
+
+
+class FoodScanResponse(FoodAnalysis):
+    """Food analysis as returned by POST /api/scan-food.
+
+    The top-level nutrition aliases keep the existing dashboard cards working
+    without a redesign; they are derived from the honest schema above and are
+    never computed independently of it.
+    """
+
+    dish_name: str
+    portion_grams: float | None = None
+    calories: float
+    protein_g: float
+    carbs_g: float
+    fat_g: float
+    fiber_g: float
+    iron_mg: float | None = None
+    organ_synergy: str = ""
+    clinical_summary: str
+    demo: bool = False
+    saved: bool = True
+    notice: str = ""
+    provider: str = ""
+    model: str = ""
+
+
+class LabReportResponse(LabAnalysis):
+    """Lab analysis as returned by POST /api/analyze-lab."""
+
+    saved: bool = True
+    demo: bool = False
+    notice: str = ""
+    provider: str = ""
+    model: str = ""
+
 # =====================================================================
 # 1. SQLITE DATABASE INITIALIZATION (REAL BACKEND VAULT)
 # =====================================================================
@@ -321,6 +598,21 @@ def init_db():
     c.execute("SELECT COUNT(*) FROM config")
     if c.fetchone()[0] == 0:
         c.execute("INSERT INTO config VALUES (1, ?, '', 1)", (os.environ.get("GEMINI_API_KEY", ""),))
+
+    conn.commit()
+
+    # Additive migration: new columns are appended so every existing row is
+    # preserved. A column is only added when it is missing, which makes the
+    # migration idempotent and safe to run on an old database.
+    for table, column, kind in (
+        ("meals", "analysis_json", "TEXT"),
+        ("meals", "confidence", "REAL"),
+        ("lab_reports", "analysis_json", "TEXT"),
+        ("lab_reports", "confidence", "REAL"),
+    ):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     conn.commit()
     conn.close()
@@ -407,15 +699,165 @@ def get_stored_api_key(passed_key: str = "") -> str:
             return cleaned
     return ""
 
+
+def get_active_api_key() -> str:
+    """Key for whichever provider is currently selected.
+
+    Gemini keys come from the request/Settings/env (existing behaviour);
+    DeepSeek is environment-only, so a browser can never read or overwrite it.
+    """
+    if ai.provider_name() == "deepseek":
+        return (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+    return get_stored_api_key()
+
+
+def ai_configured() -> bool:
+    """True when the active provider has a key and everything it needs."""
+    if not get_active_api_key():
+        return False
+    if ai.provider_name() == "gemini" and not GENAI_INSTALLED:
+        return False
+    return True
+
+
+def ai_config_block() -> dict:
+    """Credential-free description of the AI configuration for clients."""
+    block = ai.describe(ai_configured())
+    block["available"] = ai_configured()
+    return block
+
+
+def log_ai_failure(where: str, err: ai.AIError) -> None:
+    """Log the failure class only - never the key, prompt, image or results."""
+    log.warning(
+        "AI failure at %s: code=%s provider=%s model=%s status=%s retryable=%s",
+        where, err.code, err.provider or "-", err.model or "-", err.http_status,
+        err.retryable,
+    )
+
+
+def ai_http_error(where: str, err: ai.AIError) -> HTTPException:
+    """Convert a provider failure into the app's consistent error body."""
+    log_ai_failure(where, err)
+    return HTTPException(status_code=err.http_status, detail=err.as_detail())
+
+
+# Patient identifiers must never be stored or echoed back. The model is told
+# to leave them out, and this is the second line of defence for anything that
+# slips through (names on a printed report, dates of birth, phone numbers).
+_PII_PATTERNS = [
+    # Label + separator, so ordinary prose ("this name is...") is left alone.
+    re.compile(
+        r"\b(?:patient\s*(?:name|id)?|name|dob|d\.o\.b|date\s*of\s*birth|age|"
+        r"address|phone(?:\s*number)?|mobile|email|uhid|mrn|abha|id\s*number|"
+        r"contact\s*number|guardian)\b\s*[:\-#]\s*[^\n;]{0,60}",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b\d{2}[/-]\d{2}[/-]\d{2,4}\b"),
+    re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.]{2,}\b"),
+    re.compile(r"(?<![\d.])\+?\d[\d\s-]{9,}\d(?![\d.])"),
+]
+
+
+def scrub_pii(text: str) -> str:
+    """Remove obvious personal identifiers from model output before storage."""
+    if not text:
+        return ""
+    cleaned = str(text)
+    for pattern in _PII_PATTERNS:
+        cleaned = pattern.sub("[removed]", cleaned)
+    return cleaned.strip()
+
 # =====================================================================
 # 2. BACKEND API ENDPOINTS
 # =====================================================================
 @app.get("/health")
 def health():
-    """Lightweight liveness probe for hosting platforms and uptime checks."""
-    return {"ok": True, "service": "nutrisafe-ai", "ai_available": bool(
-        GENAI_INSTALLED and get_stored_api_key()
-    )}
+    """Liveness probe for hosting platforms and uptime checks.
+
+    Reports whether the process answers, whether its database is reachable and
+    whether live AI is configured - without exposing any credential.
+    """
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        conn.execute("SELECT 1").fetchone()
+        conn.close()
+        database = "ok"
+    except sqlite3.Error as exc:
+        log.error("health check could not read the database: %s", type(exc).__name__)
+        database = "error"
+
+    return {
+        "ok": database == "ok",
+        "service": "nutrisafe-ai",
+        "ai_available": ai_configured(),
+        "provider": ai.provider_name(),
+        "model": ai.model_name(),
+        "database": database,
+    }
+
+
+@app.get("/api/ai-status")
+def api_ai_status(probe: bool = False):
+    """AI connection status: configured model, key state and optional live probe.
+
+    ``?probe=true`` asks the provider whether the key works and the configured
+    model exists. The probe spends no tokens; results are cached briefly so a
+    dashboard refresh cannot hammer the provider.
+    """
+    configured = ai_configured()
+    block = ai_config_block()
+    body = {
+        "ok": True,
+        "configured": configured,
+        "ai": block,
+        "provider": block["provider"],
+        "model": block["model"],
+        "api_mode": block["api_mode"],
+        "key_configured": bool(get_active_api_key()),
+        "package_installed": block["package_installed"],
+        "vision_supported": block["vision_supported"],
+        "probe": {"performed": False, "status": "not_requested"},
+    }
+
+    if not probe:
+        body["probe"]["status"] = "skipped"
+        body["probe"]["hint"] = "Add ?probe=true to verify the key and model live."
+        return body
+
+    if not configured:
+        body["probe"]["status"] = "unconfigured"
+        body["probe"]["message"] = (
+            "No AI key is configured for the active provider, so nothing can be probed."
+        )
+        return body
+
+    with _PROBE_LOCK:
+        cached = _PROBE_CACHE.get(block["provider"], {})
+    if cached and time.time() - cached["ts"] < PROBE_TTL_SECONDS:
+        body["probe"] = dict(cached["result"])
+        body["probe"]["performed"] = False
+        body["probe"]["cached"] = True
+        return body
+
+    try:
+        result = ai.probe(get_active_api_key())
+        payload = {
+            "performed": True, "cached": False, "status": "ok",
+            "available": True, "message": result.get("detail", ""),
+        }
+    except ai.AIError as err:
+        log_ai_failure("ai-status", err)
+        payload = {
+            "performed": True, "cached": False, "status": "error",
+            "available": False, "code": err.code, "message": err.message,
+            "retryable": err.retryable, "model": err.model,
+        }
+
+    with _PROBE_LOCK:
+        _PROBE_CACHE[block["provider"]] = {"ts": time.time(), "result": payload}
+    body["probe"] = payload
+    return body
 
 
 @app.get("/api/state")
@@ -450,26 +892,42 @@ def api_get_state():
 
     stored_key = (cfg[0] if cfg else "") or ""
     env_key = os.environ.get("GEMINI_API_KEY", "")
-    has_key = looks_like_gemini_key(stored_key) or looks_like_gemini_key(env_key)
-    ai_available = bool(GENAI_INSTALLED and has_key)
+    has_key = bool(get_active_api_key())
+    ai_available = ai_configured()
+    provider_label = "Gemini" if ai.provider_name() == "gemini" else "DeepSeek"
+
     if ai_available:
-        ai_reason = "Gemini is configured. Uploaded photos and reports are analysed by Google."
-    elif not GENAI_INSTALLED:
+        ai_reason = (
+            f"{provider_label} is configured ({ai.model_name()}). "
+            "Uploaded photos and reports are analysed live by the provider."
+        )
+    elif ai.provider_name() == "gemini" and not GENAI_INSTALLED:
         ai_reason = ("The google-genai package is not installed on this server, so real AI "
                      "analysis is unavailable. No sample results are generated.")
-    elif stored_key and not looks_like_gemini_key(stored_key) and not looks_like_gemini_key(env_key):
+    elif ai.provider_name() == "gemini" and stored_key and not looks_like_gemini_key(stored_key) and not looks_like_gemini_key(env_key):
         ai_reason = ("The saved Gemini API key does not look valid: "
                      f"{gemini_key_problem(stored_key)}. Replace it in Settings with the key "
                      "from Google AI Studio. No sample results are generated.")
+    elif not has_key:
+        if ai.provider_name() == "deepseek":
+            ai_reason = ("No DEEPSEEK_API_KEY is set on this server, so real AI analysis is "
+                         "unavailable. No sample results are generated.")
+        else:
+            ai_reason = ("No Gemini API key is configured, so real AI analysis is unavailable. "
+                         "Add a key in Settings. No sample results are generated.")
     else:
-        ai_reason = ("No Gemini API key is configured, so real AI analysis is unavailable. "
-                     "Add a key in Settings. No sample results are generated.")
+        ai_reason = ("The AI provider is not ready on this server, so real analysis is "
+                     "unavailable. No sample results are generated.")
+
     return {
         "has_api_key": has_key,
         "genai_installed": GENAI_INSTALLED,
         "ai_available": ai_available,
         "ai_reason": ai_reason,
         "demo_mode": not ai_available,
+        "ai": ai_config_block(),
+        "provider": ai.provider_name(),
+        "model": ai.model_name(),
         "server_time": datetime.now().isoformat(timespec="seconds"),
         "sms_webhook": cfg[1] if cfg else "",
         "auto_open_wa": bool(cfg[2]) if cfg else True,
@@ -479,7 +937,103 @@ def api_get_state():
         "ambulance": {"lat": amb[0], "lng": amb[1], "status": amb[2], "updated_at": amb[3]} if amb else None
     }
 
-@app.post("/api/scan-food")
+FOOD_SYSTEM_PROMPT = (
+    "You are a clinical nutrition analyst examining a single photograph of food. "
+    "You reply with exactly one JSON object and nothing else: no markdown fence, "
+    "no prose before or after it."
+)
+
+FOOD_PROMPT = """Analyse the food in this photograph.
+
+Return STRICT JSON with exactly these keys and no others:
+{{
+  "food_items": [{{"name": "identifiable dish", "portion_grams": 320}}],
+  "estimated_calories": 420,
+  "macronutrients": {{"protein_g": 12.0, "carbohydrates_g": 55.0, "fat_g": 14.0, "fiber_g": 6.0}},
+  "ingredients": ["staple", "protein source", "vegetable"],
+  "nutritional_summary": "Two or three plain-language sentences.",
+  "recommendations": ["one short practical suggestion"],
+  "confidence": 0.72
+}}
+
+How to fill "food_items":
+- If the photo shows ONE prepared dish (a bowl, a plate of one recipe), return
+  exactly ONE entry naming that dish, with its whole estimated weight.
+- If the photo shows several clearly SEPARATE foods on one plate (rice, then a
+  curry, then a salad), return one entry per separate food.
+- NEVER return several alternative guesses about what the dish might be. Commit
+  to the single most likely reading. A list of competing hypotheses is wrong,
+  and it inflates every total.
+
+Rules:
+- EVERY number here is an ESTIMATE read from a photograph. Never present a
+  value as measured, exact or lab-verified, and never imply precision you do
+  not have.
+- "estimated_calories" and the macronutrients are the TOTAL for everything in
+  "food_items" combined, so they must agree with the portion weights you gave.
+- "confidence" is between 0 and 1: how sure you are that you identified the
+  food correctly. If you cannot tell what this is, return an empty
+  "food_items" list, confidence at or below 0.3, and say so in
+  "nutritional_summary".
+- Do not invent brand names, packaging text or fortification data you cannot
+  see.
+- "ingredients" lists what the dish is visibly made of, not a recipe guess.
+- "recommendations" holds at most four short, practical, non-medical tips
+  (portion balance, cooking method, pairing). Never diagnose and never
+  recommend medication or supplements.
+- Do not include a person's name, age, date of birth, address, phone number
+  or any other identifier anywhere in the output.
+
+Context from the user's latest lab report (used only to tailor the wording of
+"recommendations"; never to diagnose):
+{lab_context}
+"""
+
+
+def _ai_incomplete(where: str, exc: ValidationError, label: str) -> HTTPException:
+    """Turn a schema mismatch into a retryable 502 with a readable reason."""
+    problems = "; ".join(
+        ".".join(str(part) for part in error.get("loc", ())) + ": " + str(error.get("msg", ""))
+        for error in exc.errors()[:4]
+    )
+    log.warning("AI %s payload failed %s validation: %s", where, label, problems)
+    return HTTPException(status_code=502, detail={
+        "code": "ai_incomplete",
+        "message": (f"The model returned an unusable {label} result ({problems}). "
+                    "Nothing was saved. Please retry."),
+        "retryable": True,
+    })
+
+
+def build_food_response(analysis: FoodAnalysis, provider: str, model: str) -> dict:
+    """Combine the honest schema with the aliases the dashboard renders."""
+    data = analysis.model_dump()
+    names = [item.name.strip() for item in analysis.food_items if item.name.strip()]
+    total_portion = sum(item.portion_grams or 0 for item in analysis.food_items)
+    macros = analysis.macronutrients
+    data.update({
+        "dish_name": ", ".join(names) or "Unidentified food",
+        "portion_grams": round(total_portion, 1) if total_portion else None,
+        "calories": analysis.estimated_calories,
+        "protein_g": macros.protein_g,
+        "carbs_g": macros.carbohydrates_g,
+        "fat_g": macros.fat_g,
+        "fiber_g": macros.fiber_g,
+        # The honest schema has no iron figure; None renders as "—" instead of
+        # an invented number.
+        "iron_mg": None,
+        "organ_synergy": analysis.recommendations[0] if analysis.recommendations else "",
+        "clinical_summary": analysis.nutritional_summary,
+        "demo": False,
+        "saved": True,
+        "provider": provider,
+        "model": model,
+        "notice": "Estimated from a photograph — not measured values.",
+    })
+    return data
+
+
+@app.post("/api/scan-food", response_model=FoodScanResponse)
 async def api_scan_food(
     image: UploadFile = File(...),
     api_key: str = Form("")
@@ -499,81 +1053,155 @@ async def api_scan_food(
             "ai_available": False,
             "genai_installed": GENAI_INSTALLED,
             "has_api_key": bool(key),
+            "retryable": False,
         })
 
-    client = genai.Client(api_key=key)
+    # The declared Content-Type is only a hint; confirm the bytes really are
+    # an image before spending a provider call on them.
+    problem = content_problem(img_bytes, image.content_type or "")
+    if problem:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_file",
+            "message": f"Food photo: {problem}. Retake or re-export the image and retry.",
+            "retryable": True,
+        })
 
     conn = sqlite3.connect(DB_FILE)
     row = conn.execute("SELECT metrics_json, recommended_specialty FROM lab_reports ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
     lab_context = f"Latest Lab Metrics: {row[0]} (Focus: {row[1]})" if row else "No prior lab reports uploaded yet."
 
-    prompt = f"""
-    You are a clinical nutritionist and computer vision food analyst.
-    Analyze this real image carefully. Identify the exact food items visible, estimate the portion weight in grams, and calculate precise ICMR-NIN and USDA nutritional values.
-    Also evaluate how this meal impacts the user's lab biomarkers: {lab_context}
+    parts = [
+        {"type": "image", "data": img_bytes, "mime": image.content_type or "image/jpeg"},
+        {"type": "text", "text": FOOD_PROMPT.format(lab_context=lab_context)},
+    ]
 
-    Return STRICTLY valid JSON with these exact keys:
-    {{
-      "dish_name": "Exact name of detected dish(es)",
-      "portion_grams": 240,
-      "calories": 325,
-      "protein_g": 15.4,
-      "carbs_g": 41.2,
-      "fat_g": 8.6,
-      "iron_mg": 5.2,
-      "fiber_g": 8.1,
-      "organ_synergy": "Short clinical badge e.g. Supports Hemoglobin Synthesis",
-      "clinical_summary": "Detailed 3-sentence clinical explanation starting with 'Scan complete, Sir.' explaining the meal, its macros, and its biomarker interaction."
-    }}
-    """
     try:
-        res = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
-                types.Part.from_bytes(data=img_bytes, mime_type=image.content_type or "image/jpeg"),
-                prompt
-            ],
-            config=types.GenerateContentConfig(response_mime_type="application/json")
-        )
-        data = json.loads(res.text)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail={
-            "code": "ai_error",
-            "message": f"Gemini could not analyse this photo: {exc}. Nothing was saved.",
+        raw = ai.generate_json(key, parts, system=FOOD_SYSTEM_PROMPT)
+    except ai.AIError as err:
+        raise ai_http_error("scan-food", err)
+
+    # An empty item list means "I cannot tell what this is" - that is a
+    # legitimate answer, reported as such rather than saved as a fake meal.
+    if isinstance(raw.get("food_items"), list) and not raw["food_items"]:
+        raise HTTPException(status_code=422, detail={
+            "code": "food_not_identified",
+            "message": ("No recognisable food could be identified in this photo, so "
+                        "nothing was saved. Try a clearer, closer photo with the dish "
+                        "filling the frame."),
+            "retryable": True,
         })
 
-    required = ("dish_name", "portion_grams", "calories", "protein_g", "carbs_g",
-                "fat_g", "iron_mg", "fiber_g", "organ_synergy", "clinical_summary")
-    missing = [field for field in required if field not in data]
-    if missing:
-        raise HTTPException(status_code=502, detail={
-            "code": "ai_incomplete",
-            "message": (f"Gemini returned an incomplete result (missing: {', '.join(missing)}). "
-                        "Nothing was saved."),
-        })
+    try:
+        analysis = FoodAnalysis.model_validate(raw)
+    except ValidationError as exc:
+        raise _ai_incomplete("scan-food", exc, "food")
+
+    data = build_food_response(analysis, ai.provider_name(), ai.model_name())
 
     try:
         conn = sqlite3.connect(DB_FILE)
         conn.execute("""INSERT INTO meals
-            (timestamp, dish_name, portion_grams, calories, protein_g, carbs_g, fat_g, iron_mg, fiber_g, organ_synergy, clinical_summary)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (timestamp, dish_name, portion_grams, calories, protein_g, carbs_g, fat_g, iron_mg, fiber_g, organ_synergy, clinical_summary, analysis_json, confidence)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (datetime.now().strftime("%Y-%m-%d %H:%M"), data["dish_name"], data["portion_grams"],
              data["calories"], data["protein_g"], data["carbs_g"], data["fat_g"],
-             data["iron_mg"], data["fiber_g"], data["organ_synergy"], data["clinical_summary"]))
+             data["iron_mg"], data["fiber_g"], data["organ_synergy"], data["clinical_summary"],
+             json.dumps({k: data[k] for k in (
+                 "food_items", "estimated_calories", "macronutrients", "ingredients",
+                 "nutritional_summary", "recommendations", "confidence")}),
+             analysis.confidence))
         conn.commit()
         conn.close()
     except sqlite3.Error as exc:
+        log.error("meals insert failed: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail={
             "code": "db_error",
-            "message": f"The photo was analysed but the result could not be saved: {exc}",
+            "message": "The photo was analysed but the result could not be saved. Retry.",
+            "retryable": True,
         })
 
-    data["demo"] = False
-    data["saved"] = True
     return data
 
-@app.post("/api/analyze-lab")
+LAB_SYSTEM_PROMPT = (
+    "You are a medical laboratory report reader. You transcribe what is printed "
+    "on the page and explain it in plain language. You reply with exactly one "
+    "JSON object and nothing else: no markdown fence, no prose around it."
+)
+
+LAB_PROMPT = """Read this laboratory report and extract every test result printed on it.
+
+Return STRICT JSON with exactly these keys and no others:
+{{
+  "metrics": [
+    {{"name": "Test name as printed", "value": "13.2", "unit": "g/dL",
+      "ref_range": "12.0-16.0", "status": "NORMAL", "out_of_range": false}}
+  ],
+  "pathology_code": "BLOOD",
+  "recommended_specialty": "General Medicine",
+  "ai_clinical_analysis": "Plain-language explanation of any out-of-range result.",
+  "report_summary": "One sentence describing what this report covers.",
+  "recommended_foods": [
+    {{"biomarker_target": "Haemoglobin", "foods": "spinach, lentils",
+      "clinical_reason": "Iron-rich foods support haemoglobin formation."}}
+  ],
+  "confidence": 0.9
+}}
+
+Rules - these are absolute:
+- NEVER invent a test name, value, unit or reference range. If a value cannot
+  be read clearly, omit that metric entirely instead of guessing.
+- Copy every value EXACTLY as printed. Do not round, convert, recalculate or
+  "correct" anything, and never derive a value that is not printed.
+- "status" must be one of NORMAL, HIGH, LOW, BORDERLINE or UNKNOWN, decided
+  ONLY by comparing the printed value with the printed reference range. Use
+  UNKNOWN when no range is printed.
+- "out_of_range" is true only when the printed range shows the value is
+  outside it.
+- "ai_clinical_analysis" explains out-of-range results in simple words a
+  non-specialist can follow. Do NOT diagnose, do not name diseases as
+  conclusions, do not recommend medication, tests or treatment. Say plainly
+  that only a qualified clinician can interpret a report.
+- Keep clinical wording neutral and factual. This is an explanation, not a
+  medical opinion.
+- Do NOT include the patient's name, age, date of birth, address, phone
+  number, email, patient ID or any other identifier anywhere in the output.
+- If nothing readable is present, return "metrics": [] and say so in
+  "report_summary".
+"""
+
+
+def build_lab_response(analysis: LabAnalysis, provider: str, model: str) -> dict:
+    """Combine the extracted report with the aliases the dashboard renders."""
+    data = analysis.model_dump()
+    # One source of truth for the flag: it must always agree with the badge
+    # the user sees, and it is derived from the printed reference range only.
+    for metric in data["metrics"]:
+        metric["out_of_range"] = metric["status"] in ("HIGH", "LOW", "BORDERLINE")
+        metric["name"] = scrub_pii(metric["name"]).strip() or metric["name"]
+        metric["value"] = scrub_pii(metric["value"]).strip() or metric["value"]
+
+    flagged = sum(1 for metric in data["metrics"] if metric["out_of_range"])
+    data.update({
+        "saved": True,
+        "demo": False,
+        "notice": (
+            f"{flagged} of {len(data['metrics'])} value(s) fall outside the printed "
+            "reference range. Values are reproduced exactly as reported; this is not "
+            "a diagnosis."
+        ) if flagged else (
+            "All extracted values sit inside the printed reference ranges. Values are "
+            "reproduced exactly as reported; this is not a diagnosis."
+        ),
+        "provider": provider,
+        "model": model,
+    })
+    data["ai_clinical_analysis"] = scrub_pii(data["ai_clinical_analysis"])
+    data["report_summary"] = scrub_pii(data["report_summary"])
+    return data
+
+
+@app.post("/api/analyze-lab", response_model=LabReportResponse)
 async def api_analyze_lab(
     report_file: UploadFile = File(...),
     report_date: str = Form(...),
@@ -594,60 +1222,66 @@ async def api_analyze_lab(
             "ai_available": False,
             "genai_installed": GENAI_INSTALLED,
             "has_api_key": bool(key),
+            "retryable": False,
         })
 
-    client = genai.Client(api_key=key)
+    problem = content_problem(file_bytes, report_file.content_type or "")
+    if problem:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_file",
+            "message": f"Lab report: {problem}. Re-export or re-scan the report and retry.",
+            "retryable": True,
+        })
 
-    prompt = """
-    You are a clinical pathologist AI. Inspect this uploaded medical lab report image or PDF.
-    Extract EVERY biomarker/test result printed on the report and determine the primary medical specialty needed (blood, liver, heart, endocrine, kidney, or general).
-    Return STRICTLY valid JSON with keys: metrics (array of name, value, unit, status, ref_range), pathology_code, recommended_specialty, ai_clinical_analysis, recommended_foods (array of biomarker_target, foods, clinical_reason).
-    """
+    parts = [
+        {"type": "document", "data": file_bytes,
+         "mime": report_file.content_type or "application/pdf"},
+        {"type": "text", "text": LAB_PROMPT},
+    ]
+
     try:
-        res = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
-                types.Part.from_bytes(data=file_bytes, mime_type=report_file.content_type or "image/jpeg"),
-                prompt
-            ],
-            config=types.GenerateContentConfig(response_mime_type="application/json")
-        )
-        parsed = json.loads(res.text)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail={
-            "code": "ai_error",
-            "message": f"Gemini could not read this report: {exc}. Nothing was saved.",
+        raw = ai.generate_json(key, parts, system=LAB_SYSTEM_PROMPT)
+    except ai.AIError as err:
+        raise ai_http_error("analyze-lab", err)
+
+    if isinstance(raw.get("metrics"), list) and not raw["metrics"]:
+        raise HTTPException(status_code=422, detail={
+            "code": "no_readable_results",
+            "message": ("No readable test results were found in this file, so nothing "
+                        "was saved. Check the scan is sharp and the report is fully "
+                        "inside the frame, then retry."),
+            "retryable": True,
         })
 
-    required = ("metrics", "pathology_code", "recommended_specialty",
-                "ai_clinical_analysis", "recommended_foods")
-    missing = [field for field in required if field not in parsed]
-    if missing or not isinstance(parsed.get("metrics"), list) or not parsed["metrics"]:
-        detail_missing = ", ".join(missing) if missing else "metrics"
-        raise HTTPException(status_code=502, detail={
-            "code": "ai_incomplete",
-            "message": (f"Gemini returned an incomplete result (missing: {detail_missing}). "
-                        "Nothing was saved."),
-        })
+    try:
+        analysis = LabAnalysis.model_validate(raw)
+    except ValidationError as exc:
+        raise _ai_incomplete("analyze-lab", exc, "lab report")
+
+    data = build_lab_response(analysis, ai.provider_name(), ai.model_name())
 
     try:
         conn = sqlite3.connect(DB_FILE)
         conn.execute("""INSERT INTO lab_reports
-            (report_date, metrics_json, ai_clinical_analysis, recommended_specialty, pathology_code, recommended_foods_json)
-            VALUES (?, ?, ?, ?, ?, ?)""",
-            (report_date, json.dumps(parsed["metrics"]), parsed["ai_clinical_analysis"],
-             parsed["recommended_specialty"], parsed["pathology_code"], json.dumps(parsed["recommended_foods"])))
+            (report_date, metrics_json, ai_clinical_analysis, recommended_specialty, pathology_code, recommended_foods_json, analysis_json, confidence)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (report_date, json.dumps(data["metrics"]), data["ai_clinical_analysis"],
+             data["recommended_specialty"], data["pathology_code"],
+             json.dumps(data["recommended_foods"]),
+             json.dumps({k: data[k] for k in (
+                 "metrics", "report_summary", "confidence")}),
+             analysis.confidence))
         conn.commit()
         conn.close()
     except sqlite3.Error as exc:
+        log.error("lab_reports insert failed: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail={
             "code": "db_error",
-            "message": f"The report was analysed but the result could not be saved: {exc}",
+            "message": "The report was analysed but the result could not be saved. Retry.",
+            "retryable": True,
         })
 
-    parsed["demo"] = False
-    parsed["saved"] = True
-    return parsed
+    return data
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 OVERPASS_MIRRORS = [
@@ -1054,62 +1688,53 @@ def api_reset_api_key():
 
 @app.post("/api/verify-api-key")
 def api_verify_api_key(payload: dict = Body(default={})):
-    """Ask Google whether a key actually works.
+    """Ask the active provider whether a key (and the model) actually work.
 
     Returns HTTP 200 with ``valid: false`` for a rejected key so the dashboard
-    can show a precise message instead of treating it as a server crash.
+    can show a precise message instead of treating it as a server crash. The
+    probe spends no tokens and never echoes the key back.
     """
     supplied = payload.get("api_key") if isinstance(payload, dict) else None
-    if supplied and supplied.strip() and not looks_like_gemini_key(supplied):
+    provider = ai.provider_name()
+
+    if supplied and supplied.strip() and provider == "gemini" and not looks_like_gemini_key(supplied):
         return {
             "ok": False, "valid": False, "code": "invalid_shape",
             "message": ("That value cannot be a Gemini key: "
                         f"{gemini_key_problem(supplied)}. Copy it again from Google AI Studio."),
         }
-    key = normalize_gemini_key(supplied) if supplied else get_stored_api_key()
+
+    key = normalize_gemini_key(supplied) if supplied and provider == "gemini" else (
+        (supplied or "").strip() if supplied else get_active_api_key()
+    )
 
     if not key:
         return {
             "ok": False, "valid": False, "code": "no_key",
             "message": "No Gemini API key is configured. Paste one and save it first.",
         }
-    if not GENAI_INSTALLED:
-        return {
-            "ok": False, "valid": False, "code": "ai_unavailable",
-            "message": ("The google-genai package is not installed on this server, "
-                        "so a key cannot be verified."),
-        }
 
-    try:
-        client = genai.Client(api_key=key)
-        client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents="Reply with the single word: OK",
-        )
-    except Exception as exc:
-        text = str(exc).replace(key, "***")[:400]
-        lowered = text.lower()
-        if "api_key_invalid" in lowered or "api key not valid" in lowered:
-            return {
-                "ok": False, "valid": False, "code": "invalid_key",
-                "message": ("Google rejected this key (API_KEY_INVALID). Create a new key "
-                            "in Google AI Studio and paste it again."),
-            }
-        if "permission_denied" in lowered or "403" in lowered:
-            return {
-                "ok": False, "valid": False, "code": "permission_denied",
-                "message": ("Google refused this key for the Gemini API (permission denied). "
-                            "Check that the key belongs to a project with the Gemini API enabled."),
-            }
-        return {
-            "ok": False, "valid": False, "code": "verify_failed",
-            "message": f"Could not verify the key with Google: {text}",
-        }
+    result = ai.verify_key(key, provider)
 
-    return {
-        "ok": True, "valid": True, "code": "valid",
-        "message": "Google accepted this key. Live AI analysis is active.",
-    }
+    # A successful probe is the freshest connection status we have, so it is
+    # cached for /api/ai-status instead of being thrown away.
+    if result.get("valid"):
+        with _PROBE_LOCK:
+            _PROBE_CACHE[provider] = {
+                "ts": time.time(),
+                "result": {
+                    "performed": True, "cached": False, "status": "ok",
+                    "available": True, "message": result.get("message", ""),
+                },
+            }
+    else:
+        log.warning("API key verification failed: code=%s provider=%s",
+                    result.get("code"), provider)
+
+    result["ok"] = bool(result.get("valid"))
+    result["provider"] = provider
+    result["model"] = ai.model_name(provider)
+    return result
 
 
 @app.post("/api/save-settings")

@@ -24,7 +24,7 @@ and keeps the process running.
 
 ---
 
-## 2. Never commit the Gemini key
+## 2. Never commit the provider key
 
 The repository is public. A committed key is a leaked key: bots scan public
 repositories continuously, and GitHub secret scanning may revoke it.
@@ -36,15 +36,18 @@ Keep the key in one of these places:
 
 Never put it in:
 
-- `nutrisafeee.py`
+- `nutrisafeee.py` or `ai_providers.py`
 - `README.md` or docs
 - `static/js/*`
 - `.env` committed to Git
 - the SQLite database committed to Git
 
 `.gitignore` already excludes `.env`, `*.db`, `*.sqlite*` and `backups/`.
+`.env.example` contains placeholders only — copy it, never fill it in and
+commit it.
 
-If a key is ever exposed, revoke it in Google AI Studio and create a new one.
+If a key is ever exposed, revoke it at the provider (Google AI Studio or the
+DeepSeek console) and create a new one.
 
 ---
 
@@ -56,17 +59,20 @@ the server can:
 - read and change settings through `/api/save-settings`;
 - read contacts returned by `/api/state`;
 - write emergency-simulation rows;
-- spend Gemini quota through the analysis endpoints.
+- spend provider quota through the analysis endpoints.
 
 For a public demo:
 
 1. **Use a fresh database** with no personal contacts or reports.
-2. **Keep the Gemini key in the environment**, not in a committed file.
+2. **Keep the provider key in the environment**, not in a committed file.
 3. **Set a tight AI rate limit** (the default is 20 requests per IP per minute).
 4. **Restrict the admin and emergency routes** at a reverse proxy.
 5. **Use HTTPS** and a real domain.
-6. **Set `NUTRISAFE_CORS_ORIGINS`** to the exact origin instead of `*`.
+6. **Leave `NUTRISAFE_CORS_ORIGINS` empty** (same-origin), or set it to the
+   exact origin if the frontend is served from elsewhere.
 7. **Do not upload real medical reports or personal data.**
+8. **Mind the model's quota.** Free-tier models have small daily allowances;
+   a `429 quota_exceeded` is the honest answer, not an outage.
 
 For anything beyond a demo, add authentication before exposing the app. A
 proxy-level login is the smallest safe step.
@@ -77,11 +83,17 @@ proxy-level login is the smallest safe step.
 
 | Variable | Example | Notes |
 |---|---|---|
-| `GEMINI_API_KEY` | `AIza...` | Required for live AI; set it in the host's secret store |
+| `GEMINI_API_KEY` | (secret) | Required for live Gemini analysis; set it in the host's secret store |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Must be a model the key may use; never substituted silently |
+| `GEMINI_API_MODE` | `generate_content` | Or `interactions` for Google's Interactions API |
+| `GEMINI_TIMEOUT_SECONDS` | `45` | Per-attempt timeout |
+| `GEMINI_MAX_ATTEMPTS` | `3` | Attempts per analysis |
+| `NUTRISAFE_AI_BUDGET_SECONDS` | `70` | Must stay below the browser timeouts in `static/js/api.js` |
+| `NUTRISAFE_AI_PROVIDER` | `gemini` | Or `deepseek` (+ `DEEPSEEK_API_KEY`) |
 | `NUTRISAFE_DB` | `/data/nutrisafe.db` | Point this at a persistent disk |
 | `NUTRISAFE_HOST` | `0.0.0.0` | Most platforms require `0.0.0.0` |
 | `NUTRISAFE_PORT` | `8000` | Many platforms provide `PORT`; the `Procfile` uses it |
-| `NUTRISAFE_CORS_ORIGINS` | `https://your-domain.example` | Do not leave `*` on a public deployment |
+| `NUTRISAFE_CORS_ORIGINS` | `https://your-domain.example` | Leave empty for same-origin only |
 | `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `10` | Per client IP, per minute; `0` disables |
 
 The included `Procfile` starts the app with proxy headers so rate limiting sees
@@ -102,7 +114,8 @@ web: python -m uvicorn nutrisafeee:app --host 0.0.0.0 --port ${PORT:-8000} --pro
 5. Add `GEMINI_API_KEY` under **Environment** (secret).
 6. Add a **persistent disk** and set `NUTRISAFE_DB` to a path on it, for example
    `/var/data/nutrisafe.db`.
-7. Set `NUTRISAFE_CORS_ORIGINS` to the Render URL.
+7. `NUTRISAFE_CORS_ORIGINS` can stay empty: the pages are served from the same
+   origin. Only set it if you host the frontend somewhere else.
 8. Deploy.
 
 Without a persistent disk, the SQLite database is lost on every deploy or
@@ -180,6 +193,7 @@ BASE=https://your-domain.example
 
 curl -s "$BASE/health" | python -m json.tool
 curl -s "$BASE/api/state" | python -m json.tool | head -20
+curl -s "$BASE/api/ai-status?probe=true" | python -m json.tool
 curl -s -o /dev/null -w "%{http_code}\n" "$BASE/"
 curl -s -o /dev/null -w "%{http_code}\n" "$BASE/api/save-settings"   # expect 403 from the proxy
 
@@ -188,18 +202,26 @@ curl -s -X POST "$BASE/api/scan-food" \
   -F "image=@meal.jpg;type=image/jpeg" | python -m json.tool
 ```
 
+`/health` reports the effective `provider`, `model` and `database` state.
+`/api/ai-status?probe=true` verifies the key **and** the configured model
+against the provider without spending generation quota; `probe.status` is
+`ok`, `error`, `unconfigured` or `skipped`.
+
 `/api/state` should report `"ai_available": true` when the package and key are
-present. If it reports `"genai_installed": false`, the host did not install
-`google-genai`. If it reports `"has_api_key": false`, the key is missing or too
-short. If an upload returns `API_KEY_INVALID`, replace the key.
+present. If `"package_installed": false`, the host did not install
+`google-genai`. If `"key_configured": false`, the key is missing or malformed.
+A `404 model_unavailable` means `GEMINI_MODEL` is not available to that key —
+set it to one the key may use instead of expecting a substitution.
 
 ---
 
 ## 9. Rotating a key
 
-1. Create a new key in Google AI Studio.
-2. Update the host's `GEMINI_API_KEY` secret.
-3. Restart or redeploy the service.
+1. Create a new key (Google AI Studio for Gemini, the DeepSeek console for
+   DeepSeek).
+2. Update the host's `GEMINI_API_KEY` (or `DEEPSEEK_API_KEY`) secret.
+3. Restart or redeploy the service, then confirm with
+   `GET /api/ai-status?probe=true`.
 4. Revoke the old key.
 5. If the old key was committed, remove it from Git history as well as from the
    current files. Rewriting history is not enough on its own; rotate first.

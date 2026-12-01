@@ -8,7 +8,8 @@ report interpretation, medical resource discovery and emergency response.**
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 NutriSafe AI is a local-first health-insight application built with **FastAPI**,
-**SQLite** and a **Gemini 2.5 Flash** integration. It analyses meal
+**SQLite** and a pluggable AI layer (Google **Gemini 3.8 Flash** by default,
+DeepSeek optional). It analyses meal
 photos, extracts biomarkers from laboratory reports, finds real nearby medical
 facilities through OpenStreetMap, and demonstrates a clearly labelled emergency
 alert workflow.
@@ -58,13 +59,14 @@ clinical-intelligence interfaces that do not mislead their users.
 
 | Area | What it does |
 |---|---|
-| **Food intelligence** | Upload a meal photo; Gemini identifies the dish, estimates the portion and returns calories, protein, carbohydrates, fat, iron and fibre, plus a short clinical note. Results are stored locally. |
-| **Lab interpretation** | Upload a report image or PDF; Gemini extracts every biomarker, its value, unit, status and reference range, recommends a specialty and suggests foods linked to the findings. |
+| **Food intelligence** | Upload a meal photo; the AI identifies the dish, estimates the portion and returns calories, protein, carbohydrates, fat, fibre, visible ingredients, a plain-language summary, practical suggestions and a confidence score. Results are stored locally. |
+| **Lab interpretation** | Upload a report image or PDF; the AI extracts every test name, value, unit and reference range, flags values outside the printed range, recommends a specialty and suggests foods linked to the findings. Reported values are reproduced exactly, PII is scrubbed, and nothing is diagnosed. |
+| **Provider layer** | `ai_providers.py` owns model IDs, credentials, timeouts, retries and error classification. A missing model, bad key, quota or outage becomes a structured error with a retry hint — never a substitute model or an invented answer. |
 | **Medical network** | Finds real hospitals, clinics and pharmacies within 3 km using OpenStreetMap (Overpass, with a Nominatim fallback), sorted by distance and linked to OSM/Google Maps. |
 | **Emergency SOS** | Requires a real device location and a facility selected from the live lookup, then records a local simulation and updates contact statuses. Nothing is sent. |
 | **Responder view** | Read-only page that displays the single telemetry row. It shows “No telemetry” until a position is posted and never invents movement. |
-| **Contacts and settings** | Five editable contact slots, Gemini key management, webhook field and WhatsApp auto-open preference, all stored in SQLite. |
-| **Real-data dashboards** | `/` and `/dashboard` are bound to the API with loading, empty, success and error states. `/classic` preserves the original UI for rollback. |
+| **Contacts and settings** | Five editable contact slots, provider key management with a live connection check, webhook field and WhatsApp auto-open preference, all stored in SQLite. |
+| **Real-data dashboards** | `/` and `/dashboard` are bound to the API with loading, empty, success, error and retry states, plus duplicate-submission guards. `/classic` preserves the original UI for rollback. |
 | **Local-first delivery** | Self-hosted fonts, local icon sprite, gzip, cache headers and no third-party origin before first paint on `/`. |
 
 ---
@@ -81,13 +83,15 @@ Browser
         │  same-origin JSON
         ▼
 FastAPI (nutrisafeee.py)
-  ├─ /api/state, /api/scan-food, /api/analyze-lab
+  ├─ /api/state, /api/ai-status, /api/scan-food, /api/analyze-lab
   ├─ /api/nearby-medical, /api/emergency-dispatch, /api/cancel-emergency
   ├─ /api/ambulance-telemetry, /api/save-settings, /api/reset-api-key
-  └─ /static/*, gzip, cache headers
+  ├─ /health, central exception handlers, gzip, cache headers
+  └─ /static/*, templates
         │
         ├──▶ SQLite (config, meals, lab_reports, contacts, ambulance_telemetry)
-        ├──▶ Google Gemini 2.5 Flash   (key required, only on upload)
+        ├──▶ ai_providers.py ──▶ Gemini or DeepSeek   (key required, on upload)
+        │      gemini-3.8-flash by default, GEMINI_MODEL overrides
         └──▶ OpenStreetMap             (Overpass + Nominatim fallback)
 ```
 
@@ -105,7 +109,7 @@ project. Full component and request-flow details are in
 | Backend | Python 3.10+, FastAPI, Starlette, Uvicorn |
 | Validation | Pydantic v2, FastAPI form/body validation |
 | Storage | SQLite via the standard-library `sqlite3` module |
-| AI (key required) | `google-genai`, Gemini 2.5 Flash, JSON response mode |
+| AI (key required) | `ai_providers.py` → `google-genai` (Gemini, JSON output) or DeepSeek Chat |
 | Geospatial | OpenStreetMap Overpass API, Nominatim fallback, haversine distance |
 | Frontend | Server-rendered HTML, vanilla JavaScript, modern CSS |
 | Visualisation | Chart.js (CDN, on demand), Leaflet (CDN, on demand) |
@@ -121,6 +125,7 @@ No Node.js, bundler, frontend framework or database server is required.
 ```text
 .
 ├── nutrisafeee.py            FastAPI app, SQLite schema, API and page routes
+├── ai_providers.py           Provider layer: models, keys, timeouts, retries, errors
 ├── requirements.txt          Runtime dependencies
 ├── .env.example              Environment template (placeholders only)
 ├── .gitignore                Secrets, databases, backups and caches
@@ -142,7 +147,8 @@ No Node.js, bundler, frontend framework or database server is required.
 │   ├── fonts/                Self-hosted WOFF2 files
 │   └── img/                  Icon sprite and local image
 ├── tests/
-│   └── test_api.py           Unit tests with a temporary database
+│   ├── test_api.py           API, geometry, SOS and settings tests
+│   └── test_ai.py            Provider, schema, migration and security tests
 ├── REAL_DATA_AUDIT.md        What was fabricated and what replaced it
 └── PERFORMANCE.md            Measured delivery numbers
 ```
@@ -202,16 +208,35 @@ cp .env.example .env
 | Variable | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` | empty | Gemini key for food and lab analysis |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Model to call; never substituted silently |
+| `GEMINI_API_MODE` | `generate_content` | `generate_content` or `interactions` (Interactions API) |
+| `GEMINI_TIMEOUT_SECONDS` | `45` | Per-attempt timeout, 5–300 s |
+| `GEMINI_MAX_ATTEMPTS` | `3` | Attempts per analysis, including the first |
+| `NUTRISAFE_AI_BUDGET_SECONDS` | `70` | Hard ceiling for one analysis including retries |
+| `NUTRISAFE_AI_PROBE_TTL_SECONDS` | `120` | Cache for the key/model probe |
+| `NUTRISAFE_AI_PROVIDER` | `gemini` | `gemini` or `deepseek` |
+| `DEEPSEEK_API_KEY` | empty | DeepSeek key, only when the provider is `deepseek` |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model ID |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | DeepSeek endpoint |
+| `DEEPSEEK_VISION` | `0` | `1` allows sending images to a text-only API |
 | `NUTRISAFE_DB` | `nutrisafe_master.db` | SQLite database path |
 | `NUTRISAFE_HOST` | `0.0.0.0` | Bind address for `python nutrisafeee.py` |
 | `NUTRISAFE_PORT` | `8000` | Port for `python nutrisafeee.py` |
-| `NUTRISAFE_CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+| `NUTRISAFE_LOG_LEVEL` | `INFO` | Logging level; keys and uploads are never logged |
+| `NUTRISAFE_CORS_ORIGINS` | empty | Comma-separated allowed origins; empty means same-origin only |
 | `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `20` | AI analysis requests per client IP per minute; `0` disables |
 
 For a server reachable only from the same device, set
 `NUTRISAFE_HOST=127.0.0.1`.
 
-### Gemini
+`NUTRISAFE_AI_BUDGET_SECONDS` must stay below the browser timeouts in
+`static/js/api.js` (90 s for a food scan, 120 s for a lab report) so the client
+always receives a structured JSON error instead of a dropped connection.
+
+### AI provider
+
+All model IDs, credentials, timeouts, retries and provider errors live in
+[`ai_providers.py`](ai_providers.py); routes never call a provider directly.
 
 Live AI requires a valid API key. `requirements.txt` installs the
 `google-genai` package. Configure the key in either place:
@@ -224,9 +249,10 @@ A blank Settings field never erases a stored key. Values containing spaces or
 unexpected characters are rejected instead of being sent to Google.
 
 In the Settings panel, **Save key** stores the pasted key, **Test key** asks
-Google whether it works, and **Reset key** clears the database copy after
-confirmation. Reset does not remove a server-side `GEMINI_API_KEY` environment
-variable.
+Google whether it works, **Check connection** runs `GET /api/ai-status?probe=true`
+to confirm the key *and* the configured model are usable right now, and
+**Reset key** clears the database copy after confirmation. Reset does not remove
+a server-side `GEMINI_API_KEY` environment variable.
 
 Paste damage is cleaned up automatically: surrounding quotes, a copied
 `GEMINI_API_KEY=` prefix and line breaks from a wrapped terminal paste are
@@ -238,11 +264,30 @@ accepted instead of claiming AI is active when it is not.
 | Condition | Behaviour |
 |---|---|
 | Package missing or no key | `503 ai_unavailable`; nothing is uploaded, saved or invented |
-| Package and key present | Gemini 2.5 Flash analyses the upload; a complete result is saved locally |
-| Gemini error or incomplete JSON | `502 ai_error` / `ai_incomplete`; nothing is saved |
+| Provider and key present | The configured model analyses the upload; a complete result is saved locally |
+| Model missing for this key | `404 model_unavailable`, naming the model; no silent substitution |
+| Invalid key | `401 invalid_api_key` |
+| Rate limit or daily quota | `429 quota_exceeded`, including the provider's own reset hint |
+| Provider 5xx or overload | `502 upstream_unavailable`, retried automatically |
+| Deadline or timeout | `504 ai_timeout` |
+| Malformed or incomplete JSON | `502 ai_incomplete`; nothing is saved |
+| Image not recognised / report unreadable | `422 food_not_identified` / `no_readable_results`; nothing is saved |
+
+Every failure body has the same shape — `code`, `message`, `provider`, `model`,
+`retryable` — and `retryable: true` tells the UI to offer a **Retry** button.
 
 `GET /api/state` reports `ai_available` and a plain-language `ai_reason`; the
 dashboards use those fields to disable analysis and explain why.
+`GET /health` and `GET /api/ai-status` report the active provider, model and
+database state for monitoring.
+
+#### DeepSeek
+
+Set `NUTRISAFE_AI_PROVIDER=deepseek` and `DEEPSEEK_API_KEY` to route text
+analysis to DeepSeek. DeepSeek Chat is text-only: with `DEEPSEEK_VISION=0`
+(the default) image and PDF uploads are refused with `provider_no_vision`
+rather than sent to a model that cannot read them. There is no bundled key —
+the placeholder in `.env.example` is intentionally empty.
 
 ### OpenStreetMap
 
@@ -319,6 +364,7 @@ Summary:
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/api/state` | Meals, reports, contacts, telemetry and AI availability |
+| `GET` | `/api/ai-status` | Provider, model, key state and optional live probe |
 | `POST` | `/api/scan-food` | Analyse and save a meal photo |
 | `POST` | `/api/analyze-lab` | Analyse and save a lab report |
 | `GET` | `/api/nearby-medical` | Real facilities near a coordinate |
@@ -361,9 +407,16 @@ integration with emergency services.
 - Meals, reports, contacts, settings and telemetry stay in the local SQLite file.
 - Device coordinates are sent to OpenStreetMap for the facility lookup and are
   included in the locally generated simulation message.
-- With a Gemini key, uploads are sent to Google for analysis.
-- The Gemini key is stored in **plain text** in SQLite. Use a restricted key,
+- With a key configured, uploads are sent to the configured provider (Google by
+  default, DeepSeek when selected) for analysis.
+- Lab text returned by the model is passed through `scrub_pii()` before it is
+  stored or shown: patient-name labels, dates of birth, record numbers, email
+  addresses and phone numbers are removed. Reported test values are preserved
+  exactly as printed.
+- The provider key is stored in **plain text** in SQLite. Use a restricted key,
   keep the database private and rotate the key if it is exposed.
+- Logs record provider, model, error code and retry counts. API keys, uploaded
+  files and lab values are never written to a log line.
 - The `sms_webhook` value is returned by `/api/state` for the settings form.
   Treat it as a secret.
 - There is no authentication. Anyone who can reach the port can read and change
@@ -381,15 +434,33 @@ python -m unittest discover -s tests -v
 ```
 
 The suite uses a temporary database and stubs network calls, so real data is
-never touched. It covers geometry, Overpass parsing, upload validation,
-AI-unavailable responses, settings persistence, contact upserts, seed cleanup,
-the SOS simulation and facility caching.
+never touched and no provider quota is spent. It covers geometry, Overpass
+parsing, upload validation (type, size and magic bytes), AI-unavailable
+responses, settings persistence, contact upserts, seed cleanup, the SOS
+simulation and facility caching (`tests/test_api.py`), plus the provider layer
+(`tests/test_ai.py`):
+
+- response schemas for food and lab results, including the derived legacy
+  aliases and confidence normalisation;
+- provider error classification: invalid key, missing model, quota with reset
+  hint, 5xx overload, short deadline, network failure, malformed JSON;
+- provider configuration: model from `GEMINI_MODEL`, provider switch, DeepSeek
+  vision gating, budget below the browser timeout;
+- `/api/ai-status` with a cached probe and a failed probe;
+- food and lab analysis end to end with a mocked provider, verifying that a
+  failure saves nothing and that reported values are stored verbatim;
+- PII scrubbing of stored lab text;
+- additive schema migration, re-run idempotency and legacy row survival;
+- CORS restriction and error-handler registration.
 
 Optional live smoke test against a running server:
 
 ```bash
 NUTRISAFE_BASE_URL=http://127.0.0.1:8000 python -m unittest discover -s tests -v
 ```
+
+A real end-to-end run (photo → `gemini-3.8-flash` → structured JSON → SQLite)
+is verified manually; see the project report for the commands used.
 
 ---
 
@@ -408,11 +479,16 @@ Measured before/after numbers and the method are in
 
 ## Limitations
 
-- Gemini output is checked for required keys but not fully schema-validated.
-- Live analysis cannot run without a valid Gemini key; the app refuses rather
-  than simulating.
-- CORS defaults to `*` for local development.
-- The Gemini key is stored unencrypted.
+- Live analysis cannot run without a valid key; the app refuses rather than
+  simulating. There is no demo or sample result path.
+- The configured model must exist for the key. A missing model is reported as
+  `model_unavailable`; the app never substitutes another model.
+- Free-tier Gemini models are heavily rate limited (the default
+  `gemini-3.8-flash` allows a small number of requests per day). A `429` is
+  returned with the provider's own reset hint.
+- CORS is same-origin by default; `NUTRISAFE_CORS_ORIGINS` must be set
+  explicitly to allow another origin.
+- The provider key is stored unencrypted in SQLite.
 - There is no authentication, multi-user support or audit log.
 - Facility search depends on public OpenStreetMap services and their rate
   limits.

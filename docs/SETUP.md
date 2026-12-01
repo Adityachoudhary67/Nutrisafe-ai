@@ -92,10 +92,18 @@ the file.
 | Variable | Default | Purpose |
 |---|---|---|
 | `GEMINI_API_KEY` | empty | Gemini key used for food and lab analysis |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Model to call; never substituted silently |
+| `GEMINI_API_MODE` | `generate_content` | `generate_content` or `interactions` |
+| `GEMINI_TIMEOUT_SECONDS` | `45` | Per-attempt timeout in seconds |
+| `GEMINI_MAX_ATTEMPTS` | `3` | Attempts per analysis, including the first |
+| `NUTRISAFE_AI_BUDGET_SECONDS` | `70` | Hard ceiling for one analysis including retries |
+| `NUTRISAFE_AI_PROVIDER` | `gemini` | `gemini` or `deepseek` |
+| `DEEPSEEK_API_KEY` | empty | DeepSeek key, only when the provider is `deepseek` |
 | `NUTRISAFE_DB` | `nutrisafe_master.db` | SQLite database path |
 | `NUTRISAFE_HOST` | `0.0.0.0` | Bind address for `python nutrisafeee.py` |
 | `NUTRISAFE_PORT` | `8000` | Port for `python nutrisafeee.py` |
-| `NUTRISAFE_CORS_ORIGINS` | `*` | Comma-separated allowed browser origins |
+| `NUTRISAFE_LOG_LEVEL` | `INFO` | Logging level; keys and uploads are never logged |
+| `NUTRISAFE_CORS_ORIGINS` | empty | Allowed browser origins; empty means same-origin only |
 | `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `20` | AI analysis requests per client IP per minute; `0` disables |
 
 For a local-only server, set:
@@ -104,11 +112,11 @@ For a local-only server, set:
 NUTRISAFE_HOST=127.0.0.1
 ```
 
-### 4.2 Gemini key
+### 4.2 AI provider key
 
 You can configure the key in either of two ways:
 
-1. **Dashboard Settings** — paste it into the Gemini key field. It is stored in
+1. **Dashboard Settings** — paste it into the provider key field. It is stored in
    the `config` table of the local SQLite database. A blank field never erases
    a stored key.
 2. **Environment** — set `GEMINI_API_KEY` in `.env` or the shell. This is used
@@ -178,8 +186,9 @@ Open:
 | <http://localhost:8000/docs> | FastAPI's generated OpenAPI UI |
 | <http://localhost:8000/openapi.json> | OpenAPI schema |
 
-The first start creates the database and schema automatically. No separate
-migration or seed step is needed.
+The first start creates the database and schema automatically. There is no
+separate migration or seed step: any columns added since the schema was first
+created are added in place, without touching existing rows.
 
 ---
 
@@ -190,9 +199,13 @@ python -m unittest discover -s tests -v
 ```
 
 The suite uses a temporary database and stubs the network, so it does not touch
-your real data. It covers geometry, Overpass parsing, upload validation,
-AI-unavailable responses, settings persistence, contact upserts, seed cleanup,
-the SOS simulation and facility caching.
+your real data and spends no provider quota. It covers geometry, Overpass
+parsing, upload validation (type, size and magic bytes), AI-unavailable
+responses, settings persistence, contact upserts, seed cleanup, the SOS
+simulation and facility caching (`tests/test_api.py`), plus the provider layer
+and schemas (`tests/test_ai.py`): error classification, model configuration,
+food/lab response contracts, PII scrubbing, additive migration and CORS
+restrictions. 106 tests, roughly 10 seconds.
 
 Optional live smoke test against a running server:
 
@@ -255,13 +268,19 @@ up to an hour; hard-refresh if the old styling persists.
 | `ModuleNotFoundError: fastapi` | The virtual environment is not active, or dependencies were not installed. Run `source .venv/bin/activate` and `python -m pip install -r requirements.txt`. |
 | “AI unavailable” | `google-genai` is missing or no key is configured. Install the package and add a key in Settings. |
 | `503 ai_unavailable` from curl | Expected without a key/package. This is not a crash. |
+| `401 invalid_api_key` | The provider rejected the key. Re-paste it in Settings and use **Test key**. |
+| `404 model_unavailable` | `GEMINI_MODEL` is not available to this key. Set it to a model your key can use; the app never substitutes one for you. |
+| `429 quota_exceeded` | The provider rate limit or daily free-tier quota was reached. The message includes the provider's own reset time; wait, or use a billed key. |
+| `502 upstream_unavailable` / `504 ai_timeout` | The provider is busy or slow. The server already retried; press **Retry** in the dashboard. |
+| `502 ai_incomplete` | The model returned JSON without every required key. Nothing was saved; retry. |
+| `422 food_not_identified` / `no_readable_results` | The model honestly could not read the upload. Nothing was saved; use a clearer photo or a sharper scan. |
 | “OpenStreetMap lookup failed” | Public Overpass instances are often busy. Retry after the 60-second failure cache expires. |
 | Map area blank | Leaflet loads from a CDN the first time the Medical Network page opens. Check internet access; the facility list still works. |
 | Charts missing | Chart.js loads from a CDN on `/dashboard`. Check internet access; tables remain available. |
 | Location unavailable | Grant browser location permission. Geolocation requires HTTPS or `localhost`. |
 | “No telemetry” on `/responder` | No position has been posted. This is the correct empty state. |
 | Port already in use | Stop the other process or set `NUTRISAFE_PORT` to a free port. |
-| `Address already in use` after a crash | `pkill -f "uvicorn nutrisafeee:app"` (Termux/Linux), then restart. |
+| `Address already in use` after a crash | Stop the old listener by PID (for example `ss -ltnp \| grep 8000`, then `kill <pid>`), or set `NUTRISAFE_PORT` to a free port. Avoid `pkill -f uvicorn` — it can match the shell you are typing it in. |
 | Changes do not appear | Hard-refresh once; CSS/JS are cached for an hour, fonts/images for a year. |
 | Permission denied writing the database | The directory is not writable by the current user. Move the project to a writable location or set `NUTRISAFE_DB` to a writable path. |
 
@@ -272,7 +291,8 @@ up to an hour; hard-refresh if the old styling persists.
 Before exposing the server beyond `localhost`:
 
 - [ ] Set `NUTRISAFE_HOST=127.0.0.1` unless LAN access is intentional.
-- [ ] Set `NUTRISAFE_CORS_ORIGINS` to your real origin(s), not `*`.
+- [ ] Leave `NUTRISAFE_CORS_ORIGINS` empty (same-origin only), or set it to your
+      exact origin(s) if the frontend really is served from elsewhere.
 - [ ] Set `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` to a small value.
 - [ ] Put the app behind a reverse proxy with TLS and authentication.
 - [ ] Keep `nutrisafe_master.db`, `.env` and backups private.

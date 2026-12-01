@@ -26,6 +26,41 @@ FastAPI uses two error shapes:
 }
 ```
 
+**AI provider errors** are normalised by the central handler and always carry
+the same five fields:
+
+```json
+{
+  "detail": {
+    "code": "quota_exceeded",
+    "message": "The provider rate limit or quota was reached. Wait before retrying - nothing was analysed or saved. The provider says to retry in 18h52m38.",
+    "provider": "gemini",
+    "model": "gemini-3.8-flash",
+    "retryable": true
+  }
+}
+```
+
+`code` is stable and safe to branch on; `retryable` tells the UI whether to
+offer a **Retry** button. API keys never appear in `message`.
+
+| `code` | HTTP | Meaning |
+|---|---|---|
+| `ai_unavailable` | `503` | No provider package or no key configured |
+| `provider_no_vision` | `503` | Selected provider cannot read images/PDFs |
+| `invalid_api_key` | `401` | The provider rejected the key |
+| `model_unavailable` | `404` | The configured model does not exist for this key; never substituted |
+| `quota_exceeded` | `429` | Provider rate limit or daily quota (includes the reset hint) |
+| `rate_limited` | `429` | Per-IP limit on this server |
+| `upstream_unavailable` | `502` | Provider 5xx / overload; retryable |
+| `ai_timeout` | `504` | Deadline or network timeout; retryable |
+| `ai_network` | `502` | Network failure reaching the provider; retryable |
+| `content_blocked` | `422` | Provider safety filter refused the content |
+| `ai_invalid_response` / `ai_empty_response` | `502` | Model output was not usable JSON; discarded, nothing saved |
+| `ai_incomplete` | `502` | JSON parsed but a required key was missing |
+| `invalid_file` | `400` | Type, size or magic-byte check failed |
+| `food_not_identified` / `no_readable_results` | `422` | Model honestly reported nothing to analyse; nothing saved |
+
 Some endpoints use a plain string for `detail` (for example telemetry
 validation). Clients should accept either.
 
@@ -49,12 +84,14 @@ the standard FastAPI `422` shape:
 |---|---|
 | `200` | Success |
 | `400` | Invalid input that passed schema validation (file type, SOS inputs, telemetry range) |
-| `404` | No telemetry row exists |
-| `422` | Missing/malformed required parameter |
-| `429` | AI request rate limit exceeded for this client IP |
+| `401` | Provider rejected the API key |
+| `404` | No telemetry row exists, or the configured model is unavailable |
+| `422` | Missing/malformed required parameter, or an honest "nothing to analyse" |
+| `429` | AI provider quota, or this server's per-IP rate limit |
 | `500` | Database or template failure |
-| `502` | Gemini failed or returned incomplete JSON |
-| `503` | AI is unavailable (no package or no key) |
+| `502` | Provider failed, returned unusable JSON, or the payload was incomplete |
+| `503` | AI is unavailable (no package, no key, or provider cannot read uploads) |
+| `504` | The analysis deadline expired |
 
 ---
 
@@ -83,11 +120,21 @@ curl -s http://localhost:8000/health
 ```
 
 ```json
-{ "ok": true, "service": "nutrisafe-ai", "ai_available": false }
+{
+  "ok": true,
+  "service": "nutrisafe-ai",
+  "ai_available": true,
+  "provider": "gemini",
+  "model": "gemini-3.8-flash",
+  "database": "ok"
+}
 ```
 
-`ai_available` is `true` only when `google-genai` is installed and a plausible
-key is configured. The probe never calls Google.
+`ai_available` is `true` only when the provider package is installed and a
+plausible key is configured. The probe never calls the provider.
+`provider` and `model` are the effective values from `NUTRISAFE_AI_PROVIDER`
+and `GEMINI_MODEL` (or their DeepSeek equivalents); `database` is `ok` or
+`error`.
 
 ---
 
@@ -103,6 +150,20 @@ Returns the complete read model used by both dashboards.
   "genai_installed": false,
   "ai_available": false,
   "ai_reason": "The google-genai package is not installed on this server, so real AI analysis is unavailable. No sample results are generated.",
+  "ai": {
+    "provider": "gemini",
+    "model": "gemini-3.8-flash",
+    "api_mode": "generate_content",
+    "package_installed": true,
+    "key_configured": false,
+    "vision_supported": true,
+    "timeout_seconds": 45,
+    "max_attempts": 3,
+    "budget_seconds": 70,
+    "available": false
+  },
+  "provider": "gemini",
+  "model": "gemini-3.8-flash",
   "demo_mode": true,
   "server_time": "2026-12-01T12:00:00",
   "sms_webhook": "",
@@ -170,10 +231,13 @@ Notes:
 - `meals` is limited to the 20 most recent rows, newest first.
 - `reports` is ordered by `report_date` then `id`, oldest first.
 - `ambulance` is `null` when no telemetry row exists.
-- `ai_available` is `true` only when `google-genai` is installed **and** a
-  stored or environment key has a plausible Gemini key shape. Values containing
+- `ai_available` is `true` only when the provider package is installed **and**
+  a stored or environment key has a plausible key shape. Values containing
   spaces or unexpected characters are reported as invalid instead of being
   sent to Google.
+- `ai` is the effective AI configuration (provider, model, API mode, timeouts,
+  retry budget). `provider` and `model` are repeated at the top level for
+  clients that only need those two.
 - `demo_mode` is the inverse of `ai_available`. It means “AI analysis is
   refused”, not “sample data is shown”.
 - `sms_webhook` is returned in clear text for the settings form. Treat it as a
@@ -181,9 +245,59 @@ Notes:
 
 ---
 
+## `GET /api/ai-status`
+
+Connection status for the active provider: configured model, API mode, key
+state and, optionally, a live probe.
+
+| Query | Type | Default | Notes |
+|---|---|---|---|
+| `probe` | boolean | `false` | `true` verifies the key **and** the configured model against the provider |
+
+**Response `200`**
+
+```json
+{
+  "ok": true,
+  "configured": true,
+  "ai": {
+    "provider": "gemini",
+    "model": "gemini-3.8-flash",
+    "api_mode": "generate_content",
+    "package_installed": true,
+    "key_configured": true,
+    "vision_supported": true,
+    "timeout_seconds": 45,
+    "max_attempts": 3,
+    "budget_seconds": 70,
+    "available": true
+  },
+  "provider": "gemini",
+  "model": "gemini-3.8-flash",
+  "probe": {
+    "performed": true,
+    "cached": false,
+    "status": "ok",
+    "available": true,
+    "message": "Key accepted; 'gemini-3.8-flash' is available."
+  }
+}
+```
+
+`probe.status` is one of `skipped`, `ok`, `unconfigured` or `error`. A failed
+probe includes `code` (for example `model_unavailable`, `invalid_api_key`,
+`quota_exceeded`) and `hint`. Successful probes are cached for
+`NUTRISAFE_AI_PROBE_TTL_SECONDS` (default 120 s); the probe itself uses the
+provider's free metadata call, so it costs no generation quota.
+
+Never returns the key. The dashboard's **Check connection** button calls this
+with `probe=true`.
+
+---
+
 ## `POST /api/scan-food`
 
-Analyse a food photo with Gemini and save the result.
+Analyse a food photo with the configured provider and save the result.
 
 **Request** — `multipart/form-data`
 
@@ -197,36 +311,65 @@ curl -X POST http://localhost:8000/api/scan-food \
   -F "image=@meal.jpg;type=image/jpeg"
 ```
 
-**Response `200`**
+**Response `200`** — the seven honest keys are required, then the aliases the
+existing dashboard cards render:
 
 ```json
 {
-  "dish_name": "Dal tadka with roti",
-  "portion_grams": 240,
-  "calories": 325,
-  "protein_g": 15.4,
-  "carbs_g": 41.2,
-  "fat_g": 8.6,
-  "iron_mg": 5.2,
-  "fiber_g": 8.1,
-  "organ_synergy": "Supports haemoglobin synthesis",
-  "clinical_summary": "Scan complete, Sir. ...",
+  "food_items": [
+    { "name": "Salmon poke bowl", "portion_grams": 350.0 }
+  ],
+  "estimated_calories": 560,
+  "macronutrients": {
+    "protein_g": 28.0,
+    "carbohydrates_g": 62.0,
+    "fat_g": 18.0,
+    "fiber_g": 6.5
+  },
+  "ingredients": ["white rice", "salmon", "avocado", "seaweed salad"],
+  "nutritional_summary": "A rice bowl with salmon and vegetables providing protein, fibre and unsaturated fats.",
+  "recommendations": ["Request dressing on the side to manage sodium."],
+  "confidence": 0.85,
+
+  "dish_name": "Salmon poke bowl",
+  "portion_grams": 350.0,
+  "calories": 560,
+  "protein_g": 28.0,
+  "carbs_g": 62.0,
+  "fat_g": 18.0,
+  "fiber_g": 6.5,
+  "iron_mg": null,
+  "organ_synergy": "Request dressing on the side to manage sodium.",
+  "clinical_summary": "A rice bowl with salmon and vegetables ...",
   "demo": false,
-  "saved": true
+  "saved": true,
+  "notice": "Estimated from a photograph — not measured values.",
+  "provider": "gemini",
+  "model": "gemini-3.8-flash"
 }
 ```
+
+Every figure is an estimate. `iron_mg` is `null` because the honest schema has
+no iron measurement — nothing is invented to fill the card. `dish_name` and
+`portion_grams` are derived from `food_items` (concatenated names, summed
+weights), so they can never disagree with the list.
 
 **Errors**
 
 | Status | `code` | Cause |
 |---|---|---|
 | `400` | — (string `detail`) | Unsupported type, empty file, or file larger than 10 MB |
+| `400` | `invalid_file` | The bytes do not match the declared type (magic-byte check) |
 | `422` | — (FastAPI list) | `image` field missing |
-| `502` | `ai_error` | Gemini request failed |
-| `502` | `ai_incomplete` | Gemini JSON lacked one or more required keys |
+| `422` | `food_not_identified` | The model honestly could not identify the food; nothing saved |
+| `401` | `invalid_api_key` | The provider rejected the key |
+| `404` | `model_unavailable` | `GEMINI_MODEL` is not available to this key; no substitution |
+| `429` | `quota_exceeded` / `rate_limited` | Provider quota, or this server's per-IP limit |
+| `502` | `ai_incomplete` / `ai_invalid_response` / `ai_network` | Unusable model output; discarded, nothing saved |
+| `502` | `upstream_unavailable` | Provider 5xx; retried automatically first |
+| `503` | `ai_unavailable` / `provider_no_vision` | No package, no key, or a provider that cannot read images |
+| `504` | `ai_timeout` | Deadline expired after every attempt |
 | `500` | `db_error` | The result could not be saved |
-| `503` | `ai_unavailable` | `google-genai` missing or no key configured |
-| `429` | `rate_limited` | Too many analysis requests from this IP |
 
 `503` example:
 
@@ -237,18 +380,22 @@ curl -X POST http://localhost:8000/api/scan-food \
     "message": "Real food analysis is unavailable because no valid Gemini API key is configured. Add a Gemini API key in Settings and try again. No sample or placeholder nutrition values are generated.",
     "ai_available": false,
     "genai_installed": true,
-    "has_api_key": false
+    "has_api_key": false,
+    "retryable": false
   }
 }
 ```
 
-Nothing is written to the database unless a complete, valid result is produced.
+Validation order is deliberate: type/size → AI availability → magic bytes →
+provider call. Nothing is written to the database unless a complete, valid
+result is produced.
 
 ---
 
 ## `POST /api/analyze-lab`
 
-Extract biomarkers from a lab report with Gemini and save the result.
+Extract biomarkers from a lab report with the configured provider and save the
+result.
 
 **Request** — `multipart/form-data`
 
@@ -271,38 +418,67 @@ curl -X POST http://localhost:8000/api/analyze-lab \
   "metrics": [
     {
       "name": "Haemoglobin",
-      "value": 13.2,
+      "value": "11.2",
       "unit": "g/dL",
+      "ref_range": "13.0-17.0",
+      "status": "LOW",
+      "out_of_range": true
+    },
+    {
+      "name": "Platelets",
+      "value": "185",
+      "unit": "10^3/uL",
+      "ref_range": "150-450",
       "status": "NORMAL",
-      "ref_range": "12-16"
+      "out_of_range": false
     }
   ],
-  "pathology_code": "blood",
-  "recommended_specialty": "Haematologist",
-  "ai_clinical_analysis": "Clinical summary text...",
+  "pathology_code": "BLOOD",
+  "recommended_specialty": "General Medicine",
+  "ai_clinical_analysis": "Haemoglobin sits below the printed range ...",
+  "report_summary": "Complete blood count with liver and glucose markers.",
   "recommended_foods": [
     {
       "biomarker_target": "Haemoglobin",
-      "foods": "Spinach, lentils, dates",
-      "clinical_reason": "Iron and folate support..."
+      "foods": "spinach, lentils",
+      "clinical_reason": "Iron-rich foods support haemoglobin formation."
     }
   ],
+  "confidence": 0.91,
+
+  "notice": "1 of 2 value(s) fall outside the printed reference range. Values are reproduced exactly as reported; this is not a diagnosis.",
   "demo": false,
-  "saved": true
+  "saved": true,
+  "provider": "gemini",
+  "model": "gemini-3.8-flash"
 }
 ```
+
+- `value` is always a **string** holding the printed value; it is never
+  recomputed, reformatted or rounded.
+- `out_of_range` is derived from `status` (`HIGH`, `LOW`, `BORDERLINE`), so the
+  flag can never contradict the badge the user sees.
+- `ai_clinical_analysis` and `report_summary` pass through `scrub_pii()`:
+  patient names, dates of birth, record numbers, e-mails and phone numbers are
+  removed before storage.
+- The response explains values in plain language and never diagnoses.
 
 **Errors**
 
 | Status | `code` | Cause |
 |---|---|---|
 | `400` | — (string `detail`) | Unsupported type, empty file, or file larger than 10 MB |
+| `400` | `invalid_file` | The bytes do not match the declared type (magic-byte check) |
 | `422` | — (FastAPI list) | `report_file` or `report_date` missing |
-| `502` | `ai_error` | Gemini request failed |
-| `502` | `ai_incomplete` | Missing keys, or `metrics` missing/empty |
+| `422` | `no_readable_results` | The model found nothing readable; nothing saved |
+| `401` | `invalid_api_key` | The provider rejected the key |
+| `404` | `model_unavailable` | `GEMINI_MODEL` is not available to this key; no substitution |
+| `429` | `quota_exceeded` / `rate_limited` | Provider quota, or this server's per-IP limit |
+| `502` | `ai_incomplete` / `ai_invalid_response` / `ai_network` | Unusable model output; discarded, nothing saved |
+| `502` | `upstream_unavailable` | Provider 5xx; retried automatically first |
+| `503` | `ai_unavailable` / `provider_no_vision` | No package, no key, or a provider that cannot read PDFs |
+| `504` | `ai_timeout` | Deadline expired after every attempt |
 | `500` | `db_error` | The result could not be saved |
-| `503` | `ai_unavailable` | `google-genai` missing or no key configured |
-| `429` | `rate_limited` | Too many analysis requests from this IP |
 
 The most recent report also supplies `required_specialty` and `pathology_code`
 to `/api/nearby-medical`, and is used as context for the next food analysis.
@@ -711,8 +887,9 @@ so the limiter sees the real client address. See
 
 ## CORS and content types
 
-- Default `Access-Control-Allow-Origin: *` for local development. Set
-  `NUTRISAFE_CORS_ORIGINS` to a comma-separated allow-list to restrict it.
+- **Same-origin by default.** No CORS middleware is installed unless
+  `NUTRISAFE_CORS_ORIGINS` is set to a comma-separated allow-list, so a page on
+  another origin cannot call the API with the user's cookies.
 - JSON endpoints accept `application/json`.
 - Upload endpoints require `multipart/form-data`.
 - The API does not require an `Authorization` header.

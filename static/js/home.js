@@ -88,6 +88,36 @@
     return stateNote("", '<span class="spinner"></span>' + esc(text || "Loading…"));
   }
 
+  // Structured failures carry {"code","message","retryable"}; pull the parts
+  // the page needs without string-matching the sentence.
+  function describeError(error) {
+    var detail = error && error.detail;
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      return {
+        code: detail.code || "",
+        retryable: detail.retryable === true,
+        message: (error && error.message) || detail.message || "Something went wrong."
+      };
+    }
+    return { code: "", retryable: false, message: (error && error.message) || "Something went wrong." };
+  }
+
+  // Failure note plus an optional Retry button wired to a real handler, so the
+  // user can re-run the exact same request after a transient provider error.
+  function showError(host, message, onRetry, retryLabel) {
+    if (!host) return;
+    host.className = "";
+    host.innerHTML = stateNote("error", "<strong>Analysis failed.</strong> " + esc(message));
+    if (typeof onRetry !== "function") return;
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn--primary btn--sm";
+    button.style.marginTop = "10px";
+    button.textContent = retryLabel || "Retry";
+    button.addEventListener("click", onRetry);
+    host.appendChild(button);
+  }
+
   function toast(message, kind) {
     var host = $("#h-toast-host");
     if (!host) {
@@ -393,19 +423,40 @@
   function renderFoodResult(result) {
     $("#h-food-result-note").textContent = result.saved ? "Saved to meals" : "Not saved";
     $("#h-food-result").className = "";
+
+    // Rendered from the honest schema; the top-level aliases the server sends
+    // are derived from it, so there is nothing to recompute on this side.
+    var confidence = typeof result.confidence === "number"
+      ? Math.round(result.confidence * 100) + "%"
+      : "—";
+    var ingredients = (result.ingredients || []).slice(0, 6).join(", ");
+    var tips = (result.recommendations || []).slice(0, 4);
+
     $("#h-food-result").innerHTML =
       '<h3 style="margin-bottom:4px">' + esc(result.dish_name) + "</h3>" +
-      '<p class="small muted">' + num(result.portion_grams) + " g estimated portion</p>" +
+      '<p class="small muted">' +
+        (result.portion_grams
+          ? num(result.portion_grams) + " g estimated portion"
+          : "Portion not estimated") +
+      "</p>" +
       '<div class="metric-grid" style="grid-template-columns:repeat(4,1fr);margin-top:14px">' +
         '<div class="metric"><span>Calories</span><strong>' + num(result.calories) + "</strong><small>kcal</small></div>" +
         '<div class="metric"><span>Protein</span><strong>' + num(result.protein_g, 1) + "</strong><small>g</small></div>" +
         '<div class="metric"><span>Carbs</span><strong>' + num(result.carbs_g, 1) + "</strong><small>g</small></div>" +
         '<div class="metric"><span>Fat</span><strong>' + num(result.fat_g, 1) + "</strong><small>g</small></div>" +
       "</div>" +
-      '<div class="stat-row"><span>Iron</span><strong>' + num(result.iron_mg, 1) + " mg</strong></div>" +
       '<div class="stat-row"><span>Fibre</span><strong>' + num(result.fiber_g, 1) + " g</strong></div>" +
-      '<div class="stat-row"><span>Highlight</span><strong>' + esc(result.organ_synergy || "—") + "</strong></div>" +
-      '<div class="demo-note" style="margin-top:14px">' + esc(result.clinical_summary || "") + "</div>";
+      '<div class="stat-row"><span>Confidence</span><strong>' + esc(confidence) + "</strong></div>" +
+      (ingredients
+        ? '<div class="stat-row"><span>Ingredients</span><strong style="text-align:right;font-weight:500">' + esc(ingredients) + "</strong></div>"
+        : "") +
+      (tips.length
+        ? '<div class="demo-note" style="margin-top:14px"><strong>Suggestions</strong><ul style="margin:6px 0 0 18px;padding:0">' +
+            tips.map(function (tip) { return "<li>" + esc(tip) + "</li>"; }).join("") +
+          "</ul></div>"
+        : "") +
+      '<div class="demo-note" style="margin-top:14px">' + esc(result.nutritional_summary || result.clinical_summary || "") + "</div>" +
+      '<p class="small muted" style="margin-top:10px">Estimates from a photograph — not measured values.</p>';
   }
 
   /* ------------------------------------------------------------------ labs */
@@ -762,14 +813,19 @@
 
   function renderSettings() {
     var d = app.data;
+    var provider = d.provider || "gemini";
+    var providerLabel = provider === "deepseek" ? "DeepSeek" : "Gemini";
+    var model = d.model || "";
     var pill = $("#h-ai-pill");
     pill.className = "pill " + (d.ai_available ? "green" : "amber");
     pill.textContent = d.ai_available ? "Live AI" : "Unavailable";
     $("#h-ai-status").className = "state" + (d.ai_available ? " state--ok" : " state--warn");
     $("#h-ai-status").innerHTML =
-      "<strong>" + (d.ai_available ? "Gemini is configured." : "Real AI analysis is unavailable.") + "</strong><br>" +
+      "<strong>" + (d.ai_available
+        ? providerLabel + " is configured" + (model ? " (" + esc(model) + ")" : "") + "."
+        : "Real AI analysis is unavailable.") + "</strong><br>" +
       esc(d.ai_reason) +
-      "<br><span class=\"small\">genai_installed: " + (d.genai_installed ? "yes" : "no") +
+      "<br><span class=\"small\">provider package: " + (d.genai_installed ? "yes" : "no") +
       " · key stored: " + (d.has_api_key ? "yes" : "no") + "</span>";
     var webhookInput = $("#h-sms-webhook");
     if (webhookInput && document.activeElement !== webhookInput) {
@@ -842,6 +898,40 @@
     });
   }
 
+  // Live connection check: reports the configured provider/model and asks the
+  // server to verify the key and model against the provider (no token is sent
+  // by this page, the probe runs server-side).
+  function checkConnection() {
+    var button = $("#h-ai-check");
+    var host = $("#h-ai-status");
+    button.disabled = true;
+    host.className = "state";
+    host.innerHTML = "Checking the connection with the provider…";
+    Api.aiStatus(true).then(function (status) {
+      var probe = status.probe || {};
+      var configured = status.ai || {};
+      var ok = probe.available === true;
+      host.className = "state " + (ok ? "state--ok" : "state--warn");
+      host.innerHTML =
+        "<strong>" + esc(configured.provider || status.provider || "gemini") + " · " +
+        esc(configured.model || status.model || "") + "</strong><br>" +
+        esc(probe.message || probe.hint || "No probe was performed.") +
+        "<br><span class=\"small\">mode: " + esc(configured.api_mode || "—") +
+        " · timeout: " + esc(configured.timeout_seconds) + "s" +
+        " · attempts: " + esc(configured.max_attempts) +
+        " · budget: " + esc(configured.budget_seconds) + "s</span>";
+      toast(probe.message || "Connection checked.", ok ? "ok" : "error");
+      // Deliberately no loadState() here: a probe changes nothing in state, and
+      // re-rendering would overwrite the result the user just asked for.
+    }).catch(function (error) {
+      host.className = "state state--warn";
+      host.innerHTML = "<strong>Connection check failed.</strong><br>" + esc(error.message);
+      toast(error.message, "error");
+    }).finally(function () {
+      button.disabled = false;
+    });
+  }
+
   function resetApiKey() {
     if (!window.confirm("Clear the Gemini API key stored in the local database? A server-side GEMINI_API_KEY is not affected.")) {
       return;
@@ -890,25 +980,37 @@
       });
     });
 
-    $("#h-food-analyse").addEventListener("click", function () {
+    var foodInFlight = false;
+
+    function runFoodScan() {
       var button = $("#h-food-analyse");
       var host = $("#h-food-result");
+      // One analysis at a time: a double tap must not spend two provider calls.
+      if (foodInFlight) return;
       if (!app.foodFile) { toast("Choose a photo first.", "error"); return; }
+
+      foodInFlight = true;
       button.disabled = true;
       $("#h-food-result-note").textContent = "Analysing…";
       host.className = "";
-      host.innerHTML = loadingNote("Sending the photo to Gemini…");
+      host.innerHTML = loadingNote("Analysing the photo with real AI…");
+
       Api.scanFood(app.foodFile).then(function (result) {
         renderFoodResult(result);
         toast("Meal analysed and saved.", "ok");
         loadState();
       }).catch(function (error) {
+        var info = describeError(error);
         $("#h-food-result-note").textContent = "Not analysed";
-        host.innerHTML = stateNote("error", "<strong>Analysis failed.</strong> " + esc(error.message));
+        showError(host, info.message, info.retryable ? runFoodScan : null, "Retry analysis");
+        toast(info.message, "error");
       }).finally(function () {
+        foodInFlight = false;
         button.disabled = !app.data || !app.data.ai_available;
       });
-    });
+    }
+
+    $("#h-food-analyse").addEventListener("click", runFoodScan);
   }
 
   function bindLabs() {
@@ -934,14 +1036,20 @@
       $("#h-lab-analyse").disabled = !app.data || !app.data.ai_available;
     });
 
-    $("#h-lab-analyse").addEventListener("click", function () {
+    var labInFlight = false;
+
+    function runLabScan() {
       var button = $("#h-lab-analyse");
       var host = $("#h-lab-result");
+      if (labInFlight) return;
       if (!app.labFile) { toast("Choose a report first.", "error"); return; }
+
+      labInFlight = true;
       button.disabled = true;
       $("#h-lab-result-note").textContent = "Reading…";
       host.className = "";
-      host.innerHTML = loadingNote("Sending the report to Gemini…");
+      host.innerHTML = loadingNote("Reading the report with real AI…");
+
       Api.analyzeLab(app.labFile, $("#h-lab-date").value || new Date().toISOString().slice(0, 10))
         .then(function (parsed) {
           renderLabResult(parsed);
@@ -949,13 +1057,18 @@
           loadState();
         })
         .catch(function (error) {
+          var info = describeError(error);
           $("#h-lab-result-note").textContent = "Not analysed";
-          host.innerHTML = stateNote("error", "<strong>Analysis failed.</strong> " + esc(error.message));
+          showError(host, info.message, info.retryable ? runLabScan : null, "Retry reading the report");
+          toast(info.message, "error");
         })
         .finally(function () {
+          labInFlight = false;
           button.disabled = !app.data || !app.data.ai_available;
         });
-    });
+    }
+
+    $("#h-lab-analyse").addEventListener("click", runLabScan);
   }
 
   function bindNetwork() {
@@ -1005,6 +1118,7 @@
     $("#h-save-settings").addEventListener("click", saveSettings);
     $("#h-save-key").addEventListener("click", saveApiKey);
     $("#h-test-key").addEventListener("click", testApiKey);
+    $("#h-ai-check").addEventListener("click", checkConnection);
     $("#h-reset-key").addEventListener("click", resetApiKey);
     $("#h-save-contacts").addEventListener("click", saveContacts);
 

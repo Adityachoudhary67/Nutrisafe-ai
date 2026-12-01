@@ -164,22 +164,28 @@
       pillWrap.classList.toggle("status-pill--demo", !available);
     }
 
+    var provider = state.provider || "gemini";
+    var providerLabel = provider === "deepseek" ? "DeepSeek" : "Gemini";
+    var model = state.model || "";
+    var configured = "A " + providerLabel + " key is configured" +
+      (model ? " (" + model + ")" : "") + "; uploads are sent for analysis.";
+
     var title = UI.$("#sidebarModeTitle");
     var text = UI.$("#sidebarModeText");
     if (title) title.textContent = available ? "Live AI mode" : "AI unavailable";
     if (text) {
       text.textContent = available
-        ? "A Gemini key is configured; uploads are sent to Google for analysis."
+        ? configured
         : (state.ai_reason || "Real AI analysis is unavailable. Uploads are refused instead of returning sample data.");
     }
 
     var alert = UI.$("#scanModeText");
     if (alert) {
       alert.innerHTML = available
-        ? "<strong>Live AI mode.</strong> Your photo is sent to Gemini for analysis and saved to " +
-          "your local meal history."
+        ? "<strong>Live AI mode.</strong> Your photo is sent to " + UI.escapeHtml(providerLabel) +
+          " for analysis and saved to your local meal history."
         : "<strong>Real AI analysis is unavailable.</strong> " +
-          UI.escapeHtml(state.ai_reason || "Add a Gemini API key in Settings.") +
+          UI.escapeHtml(state.ai_reason || "Add an API key in Settings.") +
           " Uploads are refused instead of returning sample results.";
     }
   }
@@ -399,15 +405,21 @@
       });
     }
 
-    form.addEventListener("submit", async function (event) {
-      event.preventDefault();
+    var scanInFlight = false;
+
+    async function runScan() {
+      // One analysis at a time: a double-click must not spend two provider
+      // calls or write two meal rows.
+      if (scanInFlight) return;
       if (!app.scanFile) {
         UI.toast("Choose a meal photo first.", "warning");
         return;
       }
 
+      scanInFlight = true;
       UI.setBusy(submit, true, "Analysing…");
       var empty = UI.$("#scanEmpty");
+      if (empty) empty.hidden = false;
       if (empty) empty.innerHTML = '<div class="skeleton skeleton--block"></div><div class="skeleton skeleton--text"></div><div class="skeleton skeleton--text"></div>';
 
       try {
@@ -416,11 +428,18 @@
         UI.toast("Meal analysed and saved.", "success");
         await loadState({ silent: true });
       } catch (error) {
-        renderScanError(error.message);
-        UI.toast(error.message, "error");
+        var info = UI.describeApiError(error);
+        renderScanError(info, info.retryable ? runScan : null);
+        UI.toast(info.message, "error");
       } finally {
+        scanInFlight = false;
         UI.setBusy(submit, false);
       }
+    }
+
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      runScan();
     });
   }
 
@@ -450,11 +469,32 @@
           "<span>" + UI.escapeHtml(result.notice) + "</span></div>"
       : "";
 
+    // The honest schema is the source of truth; the aliases above are derived
+    // from it server-side, so nothing here is computed twice.
+    var portion = result.portion_grams;
+    var confidence = typeof result.confidence === "number"
+      ? Math.round(result.confidence * 100) + "%"
+      : "—";
+    var ingredients = (result.ingredients || []).slice(0, 6).join(", ");
+    var items = (result.food_items || []).map(function (item) {
+      return UI.escapeHtml(item.name) +
+        (item.portion_grams ? " · " + UI.formatNumber(item.portion_grams) + " g" : "");
+    }).join("<br>");
+
+    var recommendations = (result.recommendations || []).length
+      ? '<div class="result-list" style="margin-bottom:var(--space-4)">' +
+          result.recommendations.slice(0, 4).map(function (tip) {
+            return '<div class="result-row" style="align-items:flex-start">' +
+              "<span>" + UI.escapeHtml(tip) + "</span></div>";
+          }).join("") + "</div>"
+      : "";
+
     host.innerHTML =
       notice +
       "<h4 style=\"margin-bottom:var(--space-1)\">" + UI.escapeHtml(result.dish_name) + "</h4>" +
-      "<p class=\"card__sub\" style=\"margin-bottom:var(--space-4)\">Estimated portion: " +
-        UI.formatNumber(result.portion_grams) + " g</p>" +
+      "<p class=\"card__sub\" style=\"margin-bottom:var(--space-4)\">" +
+        (portion ? "Estimated portion: " + UI.formatNumber(portion) + " g" : "Portion not estimated") +
+      "</p>" +
       '<div class="macro-chips" style="margin-bottom:var(--space-4)">' +
         '<span class="chip">Calories <b>' + UI.formatNumber(result.calories) + " kcal</b></span>" +
         '<span class="chip">Protein <b>' + UI.formatNumber(result.protein_g, 1) + " g</b></span>" +
@@ -462,10 +502,12 @@
         '<span class="chip">Fat <b>' + UI.formatNumber(result.fat_g, 1) + " g</b></span>" +
       "</div>" +
       '<div class="result-list" style="margin-bottom:var(--space-4)">' +
-        '<div class="result-row"><span>Iron</span><strong>' + UI.formatNumber(result.iron_mg, 1) + " mg</strong></div>" +
         '<div class="result-row"><span>Fibre</span><strong>' + UI.formatNumber(result.fiber_g, 1) + " g</strong></div>" +
-        '<div class="result-row"><span>Highlight</span><strong>' + UI.escapeHtml(result.organ_synergy || "—") + "</strong></div>" +
+        '<div class="result-row"><span>Confidence</span><strong>' + confidence + "</strong></div>" +
+        (items ? '<div class="result-row" style="align-items:flex-start"><span>Detected</span><strong style="text-align:right">' + items + "</strong></div>" : "") +
+        (ingredients ? '<div class="result-row" style="align-items:flex-start"><span>Ingredients</span><strong style="text-align:right">' + UI.escapeHtml(ingredients) + "</strong></div>" : "") +
       "</div>" +
+      recommendations +
       '<div class="alert">' +
         '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
         "<span>" + UI.escapeHtml(result.clinical_summary || "") + "</span>" +
@@ -473,20 +515,13 @@
       '<p class="field__hint" style="margin-top:var(--space-3)">Estimates only. Nutrition values vary with portion size and preparation.</p>';
   }
 
-  function renderScanError(message) {
+  function renderScanError(info, onRetry) {
     var host = UI.$("#scanResult");
     var empty = UI.$("#scanEmpty");
     var badge = UI.$("#scanResultBadge");
     if (empty) empty.hidden = true;
     if (badge) badge.hidden = true;
-    if (host) {
-      host.hidden = false;
-      host.innerHTML =
-        '<div class="alert alert--danger">' +
-          '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>' +
-          "<span><strong>Analysis failed.</strong> " + UI.escapeHtml(message) + "</span>" +
-        "</div>";
-    }
+    UI.renderError(host, "Analysis failed.", info.message, onRetry, "Retry analysis");
   }
 
   /* ======================================================================
@@ -531,8 +566,11 @@
       });
     }
 
-    form.addEventListener("submit", async function (event) {
-      event.preventDefault();
+    var labInFlight = false;
+
+    async function runLab() {
+      // One report at a time, same as the food scan.
+      if (labInFlight) return;
       if (!app.labFile) {
         UI.toast("Choose a report file first.", "warning");
         return;
@@ -543,6 +581,7 @@
         return;
       }
 
+      labInFlight = true;
       UI.setBusy(submit, true, "Reading report…");
       UI.$("#labResult").innerHTML = '<div class="skeleton skeleton--block"></div><div class="skeleton skeleton--text"></div>';
 
@@ -552,15 +591,19 @@
         UI.toast("Report analysed and saved.", "success");
         await loadState({ silent: true });
       } catch (error) {
-        UI.$("#labResult").innerHTML =
-          '<div class="alert alert--danger">' +
-            '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>' +
-            "<span><strong>Could not read the report.</strong> " + UI.escapeHtml(error.message) + "</span>" +
-          "</div>";
-        UI.toast(error.message, "error");
+        var info = UI.describeApiError(error);
+        UI.renderError(UI.$("#labResult"), "Could not read the report.",
+          info.message, info.retryable ? runLab : null, "Retry reading the report");
+        UI.toast(info.message, "error");
       } finally {
+        labInFlight = false;
         UI.setBusy(submit, false);
       }
+    }
+
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      runLab();
     });
   }
 
@@ -613,8 +656,19 @@
       );
     }).join("");
 
+    var summary = result.report_summary
+      ? '<div class="alert" style="margin-bottom:var(--space-4)">' +
+          '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
+          "<span>" + UI.escapeHtml(result.report_summary) + "</span></div>"
+      : "";
+
+    var confidence = typeof result.confidence === "number"
+      ? " Extraction confidence: " + Math.round(result.confidence * 100) + "%."
+      : "";
+
     host.innerHTML =
       notice +
+      summary +
       '<div class="table-wrap" style="margin-bottom:var(--space-4)">' +
         '<table class="table"><thead><tr><th>Marker</th><th>Value</th><th>Status</th><th>Reference</th></tr></thead>' +
         "<tbody>" + rows + "</tbody></table></div>" +
@@ -624,7 +678,8 @@
       (foods ? '<h4 style="margin-bottom:var(--space-2)">Suggested foods</h4><div class="result-list">' + foods + "</div>" : "") +
       '<p class="field__hint" style="margin-top:var(--space-3)">' +
         "Suggested specialty: " + UI.escapeHtml(result.recommended_specialty || "General physician") +
-        ". This is not a diagnosis." +
+        ". Values are reproduced exactly as reported." + confidence +
+        " This is not a diagnosis." +
       "</p>";
   }
 

@@ -127,14 +127,16 @@
       var data = new FormData();
       data.append("image", file);
       if (apiKey) data.append("api_key", apiKey);
-      return request("/api/scan-food", { method: "POST", body: data, timeout: 60000 });
+      // Must stay above NUTRISAFE_AI_BUDGET_SECONDS (70 s) so the browser
+      // never gives up before the server has finished retrying.
+      return request("/api/scan-food", { method: "POST", body: data, timeout: 90000 });
     },
     analyzeLab: function (file, reportDate, apiKey) {
       var data = new FormData();
       data.append("report_file", file);
       data.append("report_date", reportDate);
       if (apiKey) data.append("api_key", apiKey);
-      return request("/api/analyze-lab", { method: "POST", body: data, timeout: 90000 });
+      return request("/api/analyze-lab", { method: "POST", body: data, timeout: 120000 });
     },
     nearbyMedical: function (lat, lng) {
       var query = "?lat=" + encodeURIComponent(lat) + "&lng=" + encodeURIComponent(lng);
@@ -167,6 +169,11 @@
         body: JSON.stringify({ api_key: apiKey || "" }),
         timeout: 40000
       });
+    },
+    // Connection status for the active provider: configured model, key state
+    // and, with live=true, a token-free probe of key + model availability.
+    aiStatus: function (live) {
+      return request("/api/ai-status" + (live ? "?probe=true" : ""), { timeout: 45000 });
     },
     getTelemetry: function () {
       return request("/api/ambulance-telemetry");

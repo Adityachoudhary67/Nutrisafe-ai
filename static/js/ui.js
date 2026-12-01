@@ -186,6 +186,56 @@
     return global.matchMedia && global.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
+  /* ---------------------------------------------------------------- errors */
+
+  // Pull the stable error code and the server's retry hint out of an ApiError.
+  // detail is either a string, a list of field errors, or the structured
+  // {"code","message","retryable"} object the API always uses for failures.
+  function describeApiError(error) {
+    var detail = error && error.detail;
+    var code = "";
+    var retryable = false;
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      code = detail.code || "";
+      retryable = detail.retryable === true;
+    }
+    return {
+      code: code,
+      retryable: retryable,
+      message: (error && error.message) || "Something went wrong."
+    };
+  }
+
+  // Render an accessible failure panel with an optional Retry button.
+  // `onRetry` is wired to a real click handler (not an inline attribute) so it
+  // can call back into the submitting code and re-run the same request.
+  function renderError(host, heading, message, onRetry, retryLabel) {
+    if (!host) return;
+    host.hidden = false;
+
+    var panel = document.createElement("div");
+    panel.className = "alert alert--danger";
+    panel.setAttribute("role", "alert");
+    panel.innerHTML =
+      '<svg class="alert__icon" width="20" height="20" aria-hidden="true">' +
+      '<use href="/static/img/icons.svg#i-alert"></use></svg>' +
+      "<span><strong>" + escapeHtml(heading) + "</strong> " +
+      escapeHtml(message) + "</span>";
+
+    host.innerHTML = "";
+    host.appendChild(panel);
+
+    if (typeof onRetry === "function") {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn--primary btn--sm";
+      button.style.marginTop = "var(--space-3)";
+      button.textContent = retryLabel || "Retry";
+      button.addEventListener("click", onRetry);
+      host.appendChild(button);
+    }
+  }
+
   global.NutriSafeUI = {
     $: $,
     $$: $$,
@@ -198,6 +248,8 @@
     applyTheme: applyTheme,
     toast: toast,
     setBusy: setBusy,
+    renderError: renderError,
+    describeApiError: describeApiError,
     skeletonBlock: skeletonBlock,
     emptyState: emptyState,
     debounce: debounce,
