@@ -173,6 +173,9 @@ the last 20 meals, all lab reports, all contacts and the telemetry row.
 non-blank key is supplied, upserts contact slots, and deletes a slot when both
 name and phone are cleared. `POST /api/reset-api-key` clears the database copy
 of the Gemini key; an environment key is left to the server operator.
+`POST /api/verify-api-key` performs a minimal Gemini call so the dashboard can
+show whether Google accepts the key; it never stores a key on its own.
+`GET /health` is a dependency-free liveness probe for hosting platforms.
 
 ---
 

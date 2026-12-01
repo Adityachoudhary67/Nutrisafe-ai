@@ -115,12 +115,20 @@ You can configure the key in either of two ways:
    when the database has no stored key.
 
 The key is stored in **plain text** either way. Use a restricted key, keep the
-database private, and rotate the key if it is exposed. Values containing spaces
-or unexpected characters are rejected rather than sent to Google.
+database private, and rotate the key if it is exposed.
 
-The Settings panel has a dedicated **Save key** button for the pasted key and a
-**Reset key** button that clears the database copy after confirmation. Reset does
-not remove a server-side `GEMINI_API_KEY` environment variable.
+The Settings panel has three controls:
+
+- **Save key** — stores the pasted key. Surrounding quotes, a copied
+  `GEMINI_API_KEY=` prefix and line breaks from a wrapped terminal paste are
+  removed first. A key with ordinary spaces is rejected with a message, because
+  a real key is one continuous string.
+- **Test key** — asks Google whether the key works and reports the result.
+- **Reset key** — clears the database copy after confirmation. It does not
+  remove a server-side `GEMINI_API_KEY` environment variable.
+
+Saving runs the Google check automatically, so the dashboard reports whether
+the key was accepted rather than assuming it is active.
 
 `requirements.txt` installs the `google-genai` package. Without a valid key,
 `/api/scan-food` and `/api/analyze-lab` return HTTP `503` `ai_unavailable`; no

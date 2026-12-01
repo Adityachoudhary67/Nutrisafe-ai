@@ -223,9 +223,17 @@ The key resolution order is: request form field → stored key → environment.
 A blank Settings field never erases a stored key. Values containing spaces or
 unexpected characters are rejected instead of being sent to Google.
 
-In the Settings panel, **Save key** stores the pasted key and **Reset key**
-clears the database copy after confirmation. Reset does not remove a
-server-side `GEMINI_API_KEY` environment variable.
+In the Settings panel, **Save key** stores the pasted key, **Test key** asks
+Google whether it works, and **Reset key** clears the database copy after
+confirmation. Reset does not remove a server-side `GEMINI_API_KEY` environment
+variable.
+
+Paste damage is cleaned up automatically: surrounding quotes, a copied
+`GEMINI_API_KEY=` prefix and line breaks from a wrapped terminal paste are
+removed. Ordinary spaces are not removed — a key with spaces is rejected with a
+message saying so, because a real key is one continuous string. Saving is
+followed by a live Google check, so the dashboard tells you whether the key was
+accepted instead of claiming AI is active when it is not.
 
 | Condition | Behaviour |
 |---|---|
@@ -319,7 +327,9 @@ Summary:
 | `GET` | `/api/ambulance-telemetry` | Read the telemetry row |
 | `POST` | `/api/ambulance-telemetry` | Upsert the telemetry row |
 | `POST` | `/api/save-settings` | Persist settings and contacts |
+| `POST` | `/api/verify-api-key` | Ask Google whether the key actually works |
 | `POST` | `/api/reset-api-key` | Clear the Gemini key stored in the local database |
+| `GET` | `/health` | Liveness probe for hosting platforms |
 
 Upload limits: 10 MB. Food images: JPEG, PNG, WebP. Lab reports additionally
 accept PDF. The two AI endpoints are rate-limited per client IP; see

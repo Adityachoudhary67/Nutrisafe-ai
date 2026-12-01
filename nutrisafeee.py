@@ -178,11 +178,63 @@ LAB_REPORT_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
 # (it does not require the historical "AIza" prefix), but it catches pasted
 # descriptions, sentences and values with whitespace.
 GEMINI_KEY_PATTERN = re.compile(r"^[A-Za-z0-9._-]{20,200}$")
+_KEY_ASSIGNMENT = re.compile(
+    r"^(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY)\s*=\s*",
+    re.IGNORECASE,
+)
+_KEY_QUOTES = "\"'`"
+
+
+def normalize_gemini_key(raw: str | None) -> str:
+    """Clean up the common ways a key gets mangled by copy/paste.
+
+    Handles surrounding quotes, an ``GEMINI_API_KEY=`` prefix copied from a
+    .env file, and newlines or spaces inserted when a terminal wraps a long
+    key. It never invents a key: a value that still has invalid characters is
+    returned unchanged so validation can reject it.
+    """
+    value = (raw or "").strip()
+    if not value:
+        return ""
+
+    value = _KEY_ASSIGNMENT.sub("", value).strip()
+
+    if len(value) >= 2 and value[0] in _KEY_QUOTES and value[-1] == value[0]:
+        value = value[1:-1].strip()
+
+    # Remove only line breaks and tabs, which terminals insert when a long key
+    # wraps. Ordinary spaces are left alone: joining words would turn a pasted
+    # sentence into something that merely looks like a key.
+    if re.search(r"[\r\n\t]", value):
+        compact = re.sub(r"[\r\n\t]+", "", value)
+        if GEMINI_KEY_PATTERN.match(compact):
+            value = compact
+
+    return value
+
+
+def gemini_key_problem(raw: str | None) -> str:
+    """Explain why a value is not usable as a Gemini key (empty when it is)."""
+    value = normalize_gemini_key(raw)
+    if not value:
+        return "no value was supplied"
+    if GEMINI_KEY_PATTERN.match(value):
+        return ""
+    if re.search(r"\s", value):
+        return "it contains spaces or line breaks; a Gemini key is one continuous string"
+    if len(value) < 20:
+        return f"it is too short ({len(value)} characters; a Gemini key is usually 39)"
+    if len(value) > 200:
+        return f"it is too long ({len(value)} characters)"
+    bad = sorted({ch for ch in value if not re.match(r"[A-Za-z0-9._-]", ch)})
+    if bad:
+        return "it contains characters a key cannot contain: " + ", ".join(repr(ch) for ch in bad[:5])
+    return "it does not look like a Gemini API key"
 
 
 def looks_like_gemini_key(key: str | None) -> bool:
     """Return True when a value has the shape of a Gemini API key."""
-    return bool(GEMINI_KEY_PATTERN.match((key or "").strip()))
+    return bool(GEMINI_KEY_PATTERN.match(normalize_gemini_key(key)))
 
 
 if os.path.isdir(STATIC_DIR):
@@ -332,13 +384,13 @@ def get_stored_api_key(passed_key: str = "") -> str:
     Obviously malformed values are ignored instead of being sent to Google.
     """
     if passed_key and passed_key.strip():
-        candidate = passed_key.strip()
+        candidate = normalize_gemini_key(passed_key)
         if not looks_like_gemini_key(candidate):
             raise HTTPException(status_code=400, detail={
                 "code": "invalid_api_key",
-                "message": ("The supplied Gemini API key does not look valid. "
-                            "Paste the key exactly as shown in Google AI Studio; "
-                            "it is a single string without spaces."),
+                "message": ("The supplied Gemini API key does not look valid: "
+                            f"{gemini_key_problem(passed_key)}. Paste the key exactly as "
+                            "shown in Google AI Studio; it is a single string without spaces."),
             })
         conn = sqlite3.connect(DB_FILE)
         conn.execute("UPDATE config SET gemini_key=? WHERE id=1", (candidate,))
@@ -349,15 +401,23 @@ def get_stored_api_key(passed_key: str = "") -> str:
     conn = sqlite3.connect(DB_FILE)
     row = conn.execute("SELECT gemini_key FROM config WHERE id=1").fetchone()
     conn.close()
-    candidates = [row[0] if row and row[0] else "", os.environ.get("GEMINI_API_KEY", "")]
-    for candidate in candidates:
-        if looks_like_gemini_key(candidate):
-            return candidate.strip()
+    for candidate in (row[0] if row and row[0] else "", os.environ.get("GEMINI_API_KEY", "")):
+        cleaned = normalize_gemini_key(candidate)
+        if looks_like_gemini_key(cleaned):
+            return cleaned
     return ""
 
 # =====================================================================
 # 2. BACKEND API ENDPOINTS
 # =====================================================================
+@app.get("/health")
+def health():
+    """Lightweight liveness probe for hosting platforms and uptime checks."""
+    return {"ok": True, "service": "nutrisafe-ai", "ai_available": bool(
+        GENAI_INSTALLED and get_stored_api_key()
+    )}
+
+
 @app.get("/api/state")
 def api_get_state():
     conn = sqlite3.connect(DB_FILE)
@@ -398,9 +458,9 @@ def api_get_state():
         ai_reason = ("The google-genai package is not installed on this server, so real AI "
                      "analysis is unavailable. No sample results are generated.")
     elif stored_key and not looks_like_gemini_key(stored_key) and not looks_like_gemini_key(env_key):
-        ai_reason = ("The saved Gemini API key does not look valid (it contains spaces or "
-                     "unexpected characters). Replace it in Settings with the key from Google "
-                     "AI Studio. No sample results are generated.")
+        ai_reason = ("The saved Gemini API key does not look valid: "
+                     f"{gemini_key_problem(stored_key)}. Replace it in Settings with the key "
+                     "from Google AI Studio. No sample results are generated.")
     else:
         ai_reason = ("No Gemini API key is configured, so real AI analysis is unavailable. "
                      "Add a key in Settings. No sample results are generated.")
@@ -992,14 +1052,76 @@ def api_reset_api_key():
     }
 
 
+@app.post("/api/verify-api-key")
+def api_verify_api_key(payload: dict = Body(default={})):
+    """Ask Google whether a key actually works.
+
+    Returns HTTP 200 with ``valid: false`` for a rejected key so the dashboard
+    can show a precise message instead of treating it as a server crash.
+    """
+    supplied = payload.get("api_key") if isinstance(payload, dict) else None
+    if supplied and supplied.strip() and not looks_like_gemini_key(supplied):
+        return {
+            "ok": False, "valid": False, "code": "invalid_shape",
+            "message": ("That value cannot be a Gemini key: "
+                        f"{gemini_key_problem(supplied)}. Copy it again from Google AI Studio."),
+        }
+    key = normalize_gemini_key(supplied) if supplied else get_stored_api_key()
+
+    if not key:
+        return {
+            "ok": False, "valid": False, "code": "no_key",
+            "message": "No Gemini API key is configured. Paste one and save it first.",
+        }
+    if not GENAI_INSTALLED:
+        return {
+            "ok": False, "valid": False, "code": "ai_unavailable",
+            "message": ("The google-genai package is not installed on this server, "
+                        "so a key cannot be verified."),
+        }
+
+    try:
+        client = genai.Client(api_key=key)
+        client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents="Reply with the single word: OK",
+        )
+    except Exception as exc:
+        text = str(exc).replace(key, "***")[:400]
+        lowered = text.lower()
+        if "api_key_invalid" in lowered or "api key not valid" in lowered:
+            return {
+                "ok": False, "valid": False, "code": "invalid_key",
+                "message": ("Google rejected this key (API_KEY_INVALID). Create a new key "
+                            "in Google AI Studio and paste it again."),
+            }
+        if "permission_denied" in lowered or "403" in lowered:
+            return {
+                "ok": False, "valid": False, "code": "permission_denied",
+                "message": ("Google refused this key for the Gemini API (permission denied). "
+                            "Check that the key belongs to a project with the Gemini API enabled."),
+            }
+        return {
+            "ok": False, "valid": False, "code": "verify_failed",
+            "message": f"Could not verify the key with Google: {text}",
+        }
+
+    return {
+        "ok": True, "valid": True, "code": "valid",
+        "message": "Google accepted this key. Live AI analysis is active.",
+    }
+
+
 @app.post("/api/save-settings")
 def api_save_settings(payload: dict = Body(...)):
-    key = (payload.get("gemini_key") or "").strip()
+    key = normalize_gemini_key(payload.get("gemini_key") or "")
     if key and not looks_like_gemini_key(key):
         raise HTTPException(status_code=400, detail={
             "code": "invalid_api_key",
-            "message": ("The Gemini API key does not look valid. Paste the key exactly as "
-                        "shown in Google AI Studio; it is a single string without spaces."),
+            "message": ("The Gemini API key does not look valid: "
+                        f"{gemini_key_problem(payload.get('gemini_key'))}. Paste the key "
+                        "exactly as shown in Google AI Studio; it is a single string "
+                        "without spaces."),
         })
 
     conn = sqlite3.connect(DB_FILE)

@@ -74,6 +74,23 @@ when the client sends `Accept-Encoding: gzip`.
 
 ---
 
+## `GET /health`
+
+Lightweight liveness probe for hosting platforms and uptime checkers.
+
+```bash
+curl -s http://localhost:8000/health
+```
+
+```json
+{ "ok": true, "service": "nutrisafe-ai", "ai_available": false }
+```
+
+`ai_available` is `true` only when `google-genai` is installed and a plausible
+key is configured. The probe never calls Google.
+
+---
+
 ## `GET /api/state`
 
 Returns the complete read model used by both dashboards.
@@ -560,9 +577,14 @@ curl -X POST http://localhost:8000/api/save-settings \
 
 Notes:
 
-- A non-blank `gemini_key` is checked for a plausible key shape. Values with
-  spaces or unexpected characters return `400 invalid_api_key` and are not
-  saved.
+- A non-blank `gemini_key` is cleaned up before validation: surrounding quotes,
+  a copied `GEMINI_API_KEY=` prefix, and line breaks from a wrapped terminal
+  paste are removed. Ordinary spaces are **not** removed.
+- Values that still fail the shape check return `400 invalid_api_key` with a
+  specific reason (too short, contains spaces, unexpected character) and are
+  not saved.
+- Saving does not prove the key works. The dashboard immediately calls
+  `/api/verify-api-key`; use that endpoint to confirm Google accepts the key.
 - Fields are limited to 80 characters (`name`, `relation`) and 40 characters
   (`phone`); extra contacts are ignored if `slot` is not an integer.
 - `last_status` is preserved for existing contacts and defaults to `Standby`.
@@ -600,6 +622,64 @@ Notes:
 - When an environment key is still active, `env_key_still_active` is `true` and
   the message explains how to disable AI completely.
 - The dashboard's **Reset key** button calls this endpoint after confirmation.
+
+---
+
+## `POST /api/verify-api-key`
+
+Ask Google whether a key actually works. This is the **Test key** button in the
+Settings panel, and it also runs automatically after **Save key**.
+
+The endpoint always returns HTTP `200`; inspect `valid` instead of the status
+code.
+
+**Request** — `application/json`, optional
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `api_key` | string | no | Key to test. When omitted, the stored or environment key is used |
+
+```bash
+curl -X POST http://localhost:8000/api/verify-api-key \
+  -H "Content-Type: application/json" \
+  -d '{"api_key": ""}'
+```
+
+**Accepted**
+
+```json
+{
+  "ok": true,
+  "valid": true,
+  "code": "valid",
+  "message": "Google accepted this key. Live AI analysis is active."
+}
+```
+
+**Malformed value** (no network call is made)
+
+```json
+{
+  "ok": false,
+  "valid": false,
+  "code": "invalid_shape",
+  "message": "That value cannot be a Gemini key: it contains spaces or line breaks; a Gemini key is one continuous string. Copy it again from Google AI Studio."
+}
+```
+
+**Rejected by Google**
+
+```json
+{
+  "ok": false,
+  "valid": false,
+  "code": "invalid_key",
+  "message": "Google rejected this key (API_KEY_INVALID). Create a new key in Google AI Studio and paste it again."
+}
+```
+
+Other codes: `no_key`, `ai_unavailable`, `permission_denied`, `verify_failed`.
+The key is redacted from any error text before it is returned.
 
 ---
 

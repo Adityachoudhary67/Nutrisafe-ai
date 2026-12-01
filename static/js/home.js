@@ -810,12 +810,35 @@
     button.disabled = true;
     Api.saveSettings({ gemini_key: key }).then(function () {
       input.value = "";
-      toast("Gemini API key saved to the local database.", "ok");
+      return verifyStoredKey();
+    }).then(function (result) {
+      toast(result.message, result.valid ? "ok" : "error");
       return loadState();
     }).catch(function (error) {
       toast(error.message, "error");
     }).finally(function () {
       button.disabled = false;
+    });
+  }
+
+  function testApiKey() {
+    var input = $("#h-gemini-key");
+    var button = $("#h-test-key");
+    button.disabled = true;
+    toast("Checking the key with Google…");
+    Api.verifyApiKey(input.value.trim()).then(function (result) {
+      toast(result.message, result.valid ? "ok" : "error");
+      return loadState();
+    }).catch(function (error) {
+      toast(error.message, "error");
+    }).finally(function () {
+      button.disabled = false;
+    });
+  }
+
+  function verifyStoredKey() {
+    return Api.verifyApiKey("").catch(function (error) {
+      return { valid: false, message: error.message };
     });
   }
 
@@ -981,6 +1004,7 @@
   function bindSettings() {
     $("#h-save-settings").addEventListener("click", saveSettings);
     $("#h-save-key").addEventListener("click", saveApiKey);
+    $("#h-test-key").addEventListener("click", testApiKey);
     $("#h-reset-key").addEventListener("click", resetApiKey);
     $("#h-save-contacts").addEventListener("click", saveContacts);
 

@@ -218,6 +218,35 @@ class TestApiKeyValidation(TempDatabaseTestCase):
             self.assertFalse(result["env_key_still_active"])
             self.assertFalse(app_module.api_get_state()["has_api_key"])
 
+    def test_key_from_env_line_is_normalized(self):
+        self.assertEqual(
+            app_module.normalize_gemini_key('GEMINI_API_KEY="AIza' + "b" * 35 + '"'),
+            "AIza" + "b" * 35,
+        )
+
+    def test_wrapped_key_is_normalized(self):
+        wrapped = "AIza" + "b" * 17 + "\n" + "b" * 18
+        self.assertEqual(app_module.normalize_gemini_key(wrapped), "AIza" + "b" * 35)
+
+    def test_internal_space_still_explains_the_problem(self):
+        problem = app_module.gemini_key_problem("AIza" + "b" * 17 + " " + "b" * 17)
+        self.assertIn("spaces", problem)
+
+    def test_verify_rejects_malformed_value_without_network(self):
+        result = app_module.api_verify_api_key({"api_key": "my new key"})
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["code"], "invalid_shape")
+        self.assertIn("spaces", result["message"])
+
+    def test_verify_without_key_reports_no_key(self):
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            result = app_module.api_verify_api_key({})
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["code"], "no_key")
+
+    def test_health_reports_ok(self):
+        self.assertTrue(app_module.health()["ok"])
+
     def test_reset_reports_an_active_environment_key(self):
         app_module.api_save_settings({"gemini_key": "valid-looking-key-1234567890"})
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "env-valid-key-1234567890"}):

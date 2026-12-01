@@ -1035,6 +1035,7 @@
 
   function bindApiKeyControls() {
     var saveKey = UI.$("#saveKey");
+    var testKey = UI.$("#testKey");
     var resetKey = UI.$("#resetKey");
 
     if (saveKey) {
@@ -1050,12 +1051,29 @@
         try {
           await Api.saveSettings({ gemini_key: key });
           input.value = "";
-          UI.toast("Gemini API key saved to the local database.", "success");
+          UI.toast("Key saved. Checking it with Google…", "success");
+          var check = await Api.verifyApiKey("");
+          UI.toast(check.message, check.valid ? "success" : "error");
           await loadState({ silent: true });
         } catch (error) {
           UI.toast(error.message, "error");
         } finally {
           UI.setBusy(saveKey, false);
+        }
+      });
+    }
+
+    if (testKey) {
+      testKey.addEventListener("click", async function () {
+        var input = UI.$("#geminiKey");
+        UI.setBusy(testKey, true, "Testing…");
+        try {
+          var result = await Api.verifyApiKey(input.value.trim());
+          UI.toast(result.message, result.valid ? "success" : "error");
+        } catch (error) {
+          UI.toast(error.message, "error");
+        } finally {
+          UI.setBusy(testKey, false);
         }
       });
     }

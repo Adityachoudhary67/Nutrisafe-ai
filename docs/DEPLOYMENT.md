@@ -178,6 +178,7 @@ That is why a public demo must use a fresh database with no personal data.
 ```bash
 BASE=https://your-domain.example
 
+curl -s "$BASE/health" | python -m json.tool
 curl -s "$BASE/api/state" | python -m json.tool | head -20
 curl -s -o /dev/null -w "%{http_code}\n" "$BASE/"
 curl -s -o /dev/null -w "%{http_code}\n" "$BASE/api/save-settings"   # expect 403 from the proxy

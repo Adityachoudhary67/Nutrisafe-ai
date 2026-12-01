@@ -160,6 +160,14 @@
     resetApiKey: function () {
       return request("/api/reset-api-key", { method: "POST" });
     },
+    verifyApiKey: function (apiKey) {
+      return request("/api/verify-api-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: apiKey || "" }),
+        timeout: 40000
+      });
+    },
     getTelemetry: function () {
       return request("/api/ambulance-telemetry");
     },
