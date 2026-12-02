@@ -391,6 +391,32 @@ Full instructions, environment variables and proxy examples:
 
 ---
 
+## Public demo (GitHub Pages)
+
+A static, mobile-responsive demo of the NutriSafe AI interface is hosted on
+GitHub Pages, serving from `docs/demo/` on the `main` branch:
+
+**Live demo:** <https://adityachoudhary67.github.io/Nutrisafe-ai/demo/>
+
+### What the demo shows
+The demo mirrors the four workflows — Food Intelligence, Lab Reports, Medical
+Network and Emergency SOS — using clearly labelled sample data only. It is a
+purely static HTML/CSS/JavaScript page hosted by GitHub Pages; it has **no
+backend**, does **not** collect personal health information, does **not** run AI
+analysis, does **not** fetch real GPS locations, and makes **no** emergency calls,
+SMS messages or dispatch requests.
+
+The full AI analysis stack (live Gemini/DeepSeek/FreeLLMAPI analysis, OpenStreetMap
+facility lookup, SQLite storage, real GPS) requires the separately hosted FastAPI
+backend described in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+### Source and documentation
+- Source repository: <https://github.com/Adityachoudhary67/Nutrisafe-ai>
+- Project documentation: <https://github.com/Adityachoudhary67/Nutrisafe-ai/blob/main/README.md>
+- Deployment guide: <https://github.com/Adityachoudhary67/Nutrisafe-ai/blob/main/docs/DEPLOYMENT.md>
+
+---
+
 ## API documentation
 
 The full endpoint reference — parameters, request bodies, response examples and
