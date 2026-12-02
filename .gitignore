@@ -22,6 +22,10 @@ nutrisafe_master.db
 
 # Private backups and pre-change copies
 backups/
+.backup/
+*.bak
+*.bak_backup
+*.backup
 
 # Python caches and virtual environments
 __pycache__/
@@ -39,6 +43,11 @@ htmlcov/
 # Logs and temporary files
 *.log
 *.tmp
+
+# Uploads and processing
+uploads/
+uploads/**
+NUTRISAFE_UPLOAD_*
 
 # OS and editor metadata
 .DS_Store

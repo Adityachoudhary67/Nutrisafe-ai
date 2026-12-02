@@ -20,7 +20,7 @@ Design rules
 Environment variables
 ---------------------
 ===============================  ==========================================
-``NUTRISAFE_AI_PROVIDER``        ``gemini`` (default) or ``deepseek``
+``NUTRISAFE_AI_PROVIDER``        ``gemini`` (default), ``deepseek`` or ``freellmapi``
 ``GEMINI_API_KEY``               Google AI Studio key
 ``GEMINI_MODEL``                 default ``gemini-3.8-flash``
 ``GEMINI_API_MODE``              ``generate_content`` (default) or
@@ -34,6 +34,11 @@ Environment variables
 ``DEEPSEEK_BASE_URL``            default ``https://api.deepseek.com/v1``
 ``DEEPSEEK_TIMEOUT_SECONDS``     per-attempt timeout, default 45
 ``DEEPSEEK_VISION``              ``0`` (default) / ``1`` - see note below
+``FREELLM_API_KEY``              FreeLLMAPI Bearer token (required)
+``FREELLM_BASE_URL``             default ``http://127.0.0.1:3001/v1``
+``FREELLM_MODEL``                default ``auto``
+``FREELLM_TIMEOUT_SECONDS``      per-attempt timeout, default 45
+``FREELLM_MAX_ATTEMPTS``         total attempts incl. retries, default 3
 ===============================  ==========================================
 
 The total budget must stay below the browser timeout configured in
@@ -83,7 +88,9 @@ except Exception:  # ImportError, or a broken install
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
-SUPPORTED_PROVIDERS = ("gemini", "deepseek")
+DEFAULT_FREELLM_MODEL = "auto"
+DEFAULT_FREELLM_BASE_URL = "http://127.0.0.1:3001/v1"
+SUPPORTED_PROVIDERS = ("gemini", "deepseek", "freellmapi")
 SUPPORTED_API_MODES = ("generate_content", "interactions")
 RETRYABLE_HTTP_STATUS = (408, 429, 500, 502, 503, 504)
 # Google rejects a manually set deadline shorter than this, so a nearly-expired
@@ -91,6 +98,46 @@ RETRYABLE_HTTP_STATUS = (408, 429, 500, 502, 503, 504)
 MIN_ATTEMPT_TIMEOUT = 10.0
 
 _KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z]{20,}")
+
+# Values chosen in the Settings panel. They take precedence over the
+# environment so a provider can be switched without restarting the server.
+# Empty strings mean "fall back to the environment / built-in default".
+_RUNTIME = {
+    "provider": "",
+    "freellm_base_url": "",
+    "freellm_model": "",
+    "freellm_api_key": "",
+}
+
+
+def set_runtime_config(
+    *,
+    provider: str | None = None,
+    freellm_base_url: str | None = None,
+    freellm_model: str | None = None,
+    freellm_api_key: str | None = None,
+) -> None:
+    """Apply Settings values without mutating the process environment.
+
+    Only non-empty, recognised values are kept; passing ``""`` clears an
+    override and restores the environment/default behaviour. Credentials are
+    never logged or returned by any public function.
+    """
+    if provider is not None:
+        candidate = (provider or "").strip().lower()
+        _RUNTIME["provider"] = candidate if candidate in SUPPORTED_PROVIDERS else ""
+    if freellm_base_url is not None:
+        _RUNTIME["freellm_base_url"] = (freellm_base_url or "").strip().rstrip("/")
+    if freellm_model is not None:
+        _RUNTIME["freellm_model"] = (freellm_model or "").strip()
+    if freellm_api_key is not None:
+        _RUNTIME["freellm_api_key"] = (freellm_api_key or "").strip()
+
+
+def clear_runtime_config() -> None:
+    """Drop every Settings override (used by tests and a hard reset)."""
+    for key in _RUNTIME:
+        _RUNTIME[key] = ""
 
 
 def _env_str(name: str, default: str) -> str:
@@ -175,6 +222,8 @@ class AIError(Exception):
 # Configuration readers
 # ---------------------------------------------------------------------------
 def provider_name() -> str:
+    if _RUNTIME["provider"]:
+        return _RUNTIME["provider"]
     name = _env_str("NUTRISAFE_AI_PROVIDER", "gemini").lower()
     return name if name in SUPPORTED_PROVIDERS else "gemini"
 
@@ -188,6 +237,8 @@ def model_name(provider: str | None = None) -> str:
     which = provider or provider_name()
     if which == "deepseek":
         return _env_str("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL)
+    if which == "freellmapi":
+        return freellm_model()
     return _env_str("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
 
 
@@ -195,14 +246,20 @@ def supports_vision(provider: str | None = None) -> bool:
     which = provider or provider_name()
     if which == "gemini":
         return True
+    if which == "freellmapi":
+        return True
     # DeepSeek: text API unless the operator explicitly enables image parts.
     return _env_bool("DEEPSEEK_VISION")
 
 
 def timeout_seconds(provider: str | None = None) -> int:
-    name = "DEEPSEEK_TIMEOUT_SECONDS" if (provider or provider_name()) == "deepseek" else "GEMINI_TIMEOUT_SECONDS"
-    #45 s per attempt: a model under load fails fast, so re-asking is cheaper
-    # than waiting out one very long attempt.
+    which = provider or provider_name()
+    if which == "deepseek":
+        name = "DEEPSEEK_TIMEOUT_SECONDS"
+    elif which == "freellmapi":
+        name = "FREELLM_TIMEOUT_SECONDS"
+    else:
+        name = "GEMINI_TIMEOUT_SECONDS"
     return _env_int(name, 45, 5, 300)
 
 
@@ -218,11 +275,34 @@ def total_budget_seconds() -> int:
 def max_attempts() -> int:
     # Providers under load answer 5xx within a few seconds, so an extra cheap
     # attempt converts a flaky503 into a successful analysis.
-    return _env_int("GEMINI_MAX_ATTEMPTS", 3, 1, 5)
+    which = provider_name()
+    if which == "deepseek":
+        return _env_int("DEEPSEEK_MAX_ATTEMPTS", 3, 1, 5)
+    elif which == "freellmapi":
+        return _env_int("FREELLM_MAX_ATTEMPTS", 3, 1, 5)
+    else:  # gemini
+        return _env_int("GEMINI_MAX_ATTEMPTS", 3, 1, 5)
 
 
 def deepseek_base_url() -> str:
     return _env_str("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).rstrip("/")
+
+
+def freellm_base_url() -> str:
+    """Base URL for the FreeLLMAPI (OpenAI-compatible) endpoint."""
+    return (_RUNTIME["freellm_base_url"]
+            or _env_str("FREELLM_BASE_URL", DEFAULT_FREELLM_BASE_URL)).rstrip("/")
+
+
+def freellm_model() -> str:
+    return _RUNTIME["freellm_model"] or _env_str("FREELLM_MODEL", DEFAULT_FREELLM_MODEL)
+
+
+def freellm_api_key() -> str:
+    """Read the FreeLLMAPI Bearer token (Settings first, then environment)."""
+    if provider_name() == "freellmapi":
+        return _RUNTIME["freellm_api_key"] or (os.getenv("FREELLM_API_KEY") or "").strip()
+    return ""
 
 
 def describe(key_configured: bool) -> dict:
@@ -301,10 +381,15 @@ def _classify_status(status: int, text: str, provider: str, model: str) -> AIErr
             provider=provider, model=model,
         )
     if status == 404 or "not_found" in lowered or "no longer available" in lowered:
+        env_name = {
+            "gemini": "GEMINI_MODEL",
+            "deepseek": "DEEPSEEK_MODEL",
+            "freellmapi": "FREELLM_MODEL",
+        }.get(provider, "GEMINI_MODEL")
         return AIError(
             503, "model_unavailable",
             f"The configured model '{model}' is not available to this key or API version. "
-            "Set GEMINI_MODEL to a model this key may use. The app will not substitute "
+            f"Set {env_name} to a model this key may use. The app will not substitute "
             "another model automatically.",
             provider=provider, model=model,
             hint="Run GET /api/ai-status to probe the model, or check the provider's model list.",
@@ -496,19 +581,25 @@ def _call_interactions(key: str, parts: list, system: str | None, model: str,
 # ---------------------------------------------------------------------------
 # DeepSeek (OpenAI-compatible chat completions)
 # ---------------------------------------------------------------------------
-def _deepseek_messages(key: str, parts: list, system: str | None) -> list:
+def _openai_messages(provider: str, parts: list, system: str | None) -> list:
+    """Build OpenAI-compatible chat messages for DeepSeek / FreeLLMAPI.
+
+    Images use the standard ``image_url`` data-URL part. PDFs use the OpenAI
+    ``file`` part for FreeLLMAPI; DeepSeek keeps refusing documents because its
+    Chat API has no document part.
+    """
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
 
     has_media = any(p.get("type") in ("image", "document") for p in parts)
-    if has_media and not supports_vision("deepseek"):
+    if has_media and not supports_vision(provider):
         raise AIError(
             400, "provider_no_vision",
-            "DeepSeek's Chat API is text-only in this configuration, so it cannot read a "
-            "photo or PDF. Use the gemini provider for uploads, or set DEEPSEEK_VISION=1 "
-            "if your DeepSeek endpoint accepts image parts.",
-            provider="deepseek", model=model_name("deepseek"),
+            f"{provider} is configured as text-only, so it cannot read a photo or PDF. "
+            "Use the gemini provider for uploads, or enable image parts for this "
+            "provider if its endpoint accepts them.",
+            provider=provider, model=model_name(provider),
             hint="NUTRISAFE_AI_PROVIDER=gemini for image/PDF analysis",
         )
 
@@ -524,29 +615,57 @@ def _deepseek_messages(key: str, parts: list, system: str | None) -> list:
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime};base64,{encoded}"},
             })
-        else:
-            # DeepSeek has no document part in the OpenAI-compatible schema.
-            raise AIError(
-                400, "provider_no_vision",
-                "DeepSeek cannot read PDF uploads. Use the gemini provider for PDF lab "
-                "reports, or convert the report to an image first.",
-                provider="deepseek", model=model_name("deepseek"),
-                hint="NUTRISAFE_AI_PROVIDER=gemini for PDF analysis",
-            )
+        elif kind == "document":
+            if provider != "freellmapi":
+                raise AIError(
+                    400, "provider_no_vision",
+                    f"{provider} cannot read PDF uploads. Use the gemini provider for PDF "
+                    "lab reports, or convert the report to an image first.",
+                    provider=provider, model=model_name(provider),
+                    hint="NUTRISAFE_AI_PROVIDER=gemini for PDF analysis",
+                )
+            encoded = base64.b64encode(part["data"]).decode("ascii")
+            mime = part.get("mime", "application/pdf")
+            contents.append({
+                "type": "file",
+                "file": {
+                    "filename": part.get("filename") or "report.pdf",
+                    "file_data": f"data:{mime};base64,{encoded}",
+                },
+            })
 
+    if not contents:
+        contents.append({"type": "text", "text": ""})
     messages.append({"role": "user", "content": contents if len(contents) > 1 else contents[0]})
     return messages
+
+
+def _deepseek_messages(key: str, parts: list, system: str | None) -> list:
+    """Backwards-compatible wrapper used by the DeepSeek call path."""
+    return _openai_messages("deepseek", parts, system)
+
+
+def _encode_json_body(payload: dict) -> bytes:
+    """Serialise once with compact separators.
+
+    The provider body can contain a base64 image, so avoiding pretty-printed
+    whitespace and a second full-size string copy keeps peak memory lower.
+    """
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
 def _call_deepseek(key: str, parts: list, system: str | None, model: str,
                    timeout: int | None = None) -> str:
     url = deepseek_base_url() + "/chat/completions"
-    body = json.dumps({
+    payload = {
         "model": model,
         "messages": _deepseek_messages(key, parts, system),
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
-    }).encode("utf-8")
+    }
+    body = _encode_json_body(payload)
+    # The encoded bytes are the only copy the request needs from here on.
+    del payload
     request = urllib.request.Request(
         url,
         data=body,
@@ -592,6 +711,63 @@ def _call_deepseek(key: str, parts: list, system: str | None, model: str,
     return text
 
 
+def _call_freellmapi(key: str, parts: list, system: str | None, model: str,
+                     timeout: int | None = None) -> str:
+    """Call FreeLLMAPI's chat completions endpoint."""
+    url = freellm_base_url() + "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": _openai_messages("freellmapi", parts, system),
+        "temperature": 0.2,
+    }
+    body = _encode_json_body(payload)
+    # Drop the message tree (and its base64 strings) before the network call.
+    del payload
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "NutriSafeAI/1.0",
+        },
+        method="POST",
+    )
+    budget = timeout or timeout_seconds("freellmapi")
+    try:
+        with urllib.request.urlopen(request, timeout=budget) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:800]
+        except Exception:
+            detail = str(exc)
+        raise _classify_status(exc.code, redact(detail, (key,)), "freellmapi", model)
+    except Exception as exc:
+        raise _classify_exception(exc, "freellmapi", model, key)
+
+    try:
+        text = payload["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise AIError(
+            502, "ai_invalid_response",
+            "FreeLLMAPI returned an unexpected response shape, so it was discarded. "
+            "Nothing was analysed or saved.",
+            provider="freellmapi", model=model, retryable=True,
+        )
+    if isinstance(text, list):  # some gateways return content parts
+        text = "".join(
+            block.get("text", "") for block in text if isinstance(block, dict)
+        )
+    if not text:
+        raise AIError(
+            502, "ai_empty_response",
+            "FreeLLMAPI returned an empty response. Please retry.",
+            provider="freellmapi", model=model, retryable=True,
+        )
+    return text
+
+
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
@@ -624,7 +800,7 @@ def generate_json(
         )
 
     model_id = model or model_name(which)
-    attempts = max_attempts() if which == "gemini" else 1
+    attempts = max_attempts()
     last_error: AIError | None = None
 
     # One hard deadline for the whole request (attempts + backoff) so the
@@ -646,6 +822,8 @@ def generate_json(
         try:
             if which == "deepseek":
                 raw = _call_deepseek(key, parts, system, model_id, attempt_timeout)
+            elif which == "freellmapi":
+                raw = _call_freellmapi(key, parts, system, model_id, attempt_timeout)
             elif api_mode() == "interactions":
                 raw = _call_interactions(key, parts, system, model_id, attempt_timeout)
             else:
@@ -684,6 +862,7 @@ def verify_key(key: str, provider: str | None = None) -> dict:
     design so the dashboard can render a precise explanation.
     """
     which = provider or provider_name()
+    model_id = model_name(which)
     if not key:
         return {
             "ok": False, "valid": False, "code": "no_key",
@@ -695,12 +874,11 @@ def verify_key(key: str, provider: str | None = None) -> dict:
             "message": "The google-genai package is not installed on this server.",
         }
 
-    model_id = model_name(which)
     try:
         probe(key, which)
     except AIError as err:
         if err.code == "invalid_api_key":
-            label = "Google" if which == "gemini" else "DeepSeek"
+            label = "Google" if which == "gemini" else ("FreeLLMAPI" if which == "freellmapi" else "DeepSeek")
             return {
                 "ok": False, "valid": False, "code": "invalid_key",
                 "message": f"{label} rejected this key ({err.code}). Create a new key in "
@@ -761,6 +939,35 @@ def probe(key: str, provider: str | None = None) -> dict:
                 f"DeepSeek returned no model named '{model_id}'. Set DEEPSEEK_MODEL to one "
                 f"of the available models (e.g. {', '.join(ids[:5]) or 'deepseek-chat'}).",
                 provider="deepseek", model=model_id,
+            )
+        return {
+            "provider": which, "model": model_id, "available": True,
+            "detail": f"Key accepted; '{model_id}' is available.",
+        }
+
+    if which == "freellmapi":
+        request = urllib.request.Request(
+            freellm_base_url() + "/models",
+            headers={"Authorization": f"Bearer {key}", "User-Agent": "NutriSafeAI/1.0"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_seconds("freellmapi")) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            ids = [m.get("id") for m in payload.get("data", []) if isinstance(m, dict)]
+        except urllib.error.HTTPError as exc:
+            body = redact((exc.read().decode("utf-8", "replace")[:400] if hasattr(exc, "read") else str(exc)), (key,))
+            raise _classify_status(exc.code, body, "freellmapi", model_id)
+        except Exception as exc:
+            raise _classify_exception(exc, "freellmapi", model_id, key)
+
+        available = (not ids) or model_id in ids
+        if not available:
+            raise AIError(
+                503, "model_unavailable",
+                f"FreeLLMAPI returned no model named '{model_id}'. Set FREELLM_MODEL to one "
+                f"of the available models (e.g. {', '.join(ids[:5]) or 'freellmapi-model'}).",
+                provider="freellmapi", model=model_id,
             )
         return {
             "provider": which, "model": model_id, "available": True,

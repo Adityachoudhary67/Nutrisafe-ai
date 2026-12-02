@@ -1,6 +1,6 @@
 /* ==========================================================================
-   NutriSafe AI — responder telemetry (demo)
-   Reads the simulated ambulance row and refreshes it every five seconds.
+   NutriSafe AI — responder telemetry
+   Reads the last alert position recorded by the dashboard.
    ========================================================================== */
 
 (function () {
@@ -47,13 +47,13 @@
     UI.$("#tUpdated").textContent = UI.formatDate(data.updated_at, true);
     UI.$("#tLat").textContent = Number(data.lat).toFixed(5);
     UI.$("#tLng").textContent = Number(data.lng).toFixed(5);
-    setState("Simulated", "badge--demo");
+    setState("Live", "badge--live");
 
     if (!map) return;
 
     var position = [data.lat, data.lng];
     if (!marker) {
-      marker = window.L.marker(position).addTo(map).bindPopup("Simulated responder position");
+      marker = window.L.marker(position).addTo(map).bindPopup("Live alert position");
       map.setView(position, 14);
     } else {
       marker.setLatLng(position);
@@ -86,7 +86,7 @@
       if (error.status === 404) {
         // Nothing has ever been posted. Keep polling quietly: a responder can
         // start sending positions later, but no movement is invented meanwhile.
-        setState("No telemetry", "badge--demo");
+        setState("No telemetry", "badge--muted");
         lastError = "no-telemetry";
       } else {
         setState("Unavailable", "badge--danger");

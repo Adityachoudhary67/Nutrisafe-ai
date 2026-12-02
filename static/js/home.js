@@ -5,7 +5,7 @@
      POST /api/scan-food        Gemini meal analysis (503 when unavailable)
      POST /api/analyze-lab      Gemini lab-report extraction (503 when unavailable)
      GET  /api/nearby-medical   real OpenStreetMap facilities
-     POST /api/emergency-dispatch / cancel-emergency   local simulation
+     POST /api/emergency-dispatch / cancel-emergency   genuine alert + optional webhook
      POST /api/save-settings    contacts and configuration
    Nothing here invents a meal, a marker, a facility or a notification.
    ========================================================================== */
@@ -73,11 +73,47 @@
 
   function fmtBytes(bytes) {
     if (bytes === null || bytes === undefined) return "";
-    var units = ["B", "KB", "MB"];
+    var units = ["B", "KB", "MB", "GB"];
     var size = Number(bytes);
     var i = 0;
     while (size >= 1024 && i < units.length - 1) { size /= 1024; i += 1; }
     return size.toFixed(i === 0 ? 0 : 1) + " " + units[i];
+  }
+
+  // Backend limits: 1 GiB for both images and PDFs. Files above 25 MB skip
+  // browser decoding and are streamed to the server, which resizes them.
+  var IMAGE_UPLOAD_LIMIT = 1024 * 1024 * 1024;
+  var PDF_UPLOAD_LIMIT = 1024 * 1024 * 1024;
+  var CLIENT_DECODE_LIMIT = 25 * 1024 * 1024;
+  var ALLOWED_IMAGE_TYPES = [
+    "image/jpeg", "image/png", "image/webp",
+    "image/gif", "image/bmp", "image/tiff"
+  ];
+
+  function prepareForUpload(file) {
+    if (file.size > CLIENT_DECODE_LIMIT) {
+      toast("Large photo: the server will resize it before analysis.", "warn");
+      return Promise.resolve(file);
+    }
+    if (!window.ImageUtils || typeof window.ImageUtils.prepareImage !== "function") {
+      if (file.size <= IMAGE_UPLOAD_LIMIT) return Promise.resolve(file);
+      return Promise.reject(new Error(
+        "This browser cannot resize photos. Choose a smaller image."
+      ));
+    }
+    return window.ImageUtils.prepareImage(file, { maxEdge: 1600, quality: 0.85 })
+      .then(function (prepared) {
+        if (prepared.size > IMAGE_UPLOAD_LIMIT) {
+          throw new Error("The optimised photo is still larger than the 1 GB limit.");
+        }
+        return prepared;
+      }, function () {
+        if (file.size <= CLIENT_DECODE_LIMIT) {
+          toast("Could not optimise this photo; uploading the original.", "warn");
+          return file;
+        }
+        return file;
+      });
   }
 
   function stateNote(kind, html) {
@@ -251,11 +287,13 @@
 
   function renderMode() {
     var d = app.data;
+    var label = providerLabel(d.provider || "gemini");
     var banner = $("#h-mode-banner");
     if (banner) {
       if (d.ai_available) {
         banner.className = "state state--ok";
-        banner.innerHTML = "<strong>Live AI mode.</strong> Gemini is configured. Photos and lab reports are sent to Google for analysis and saved to your local database.";
+        banner.innerHTML = "<strong>Live AI mode.</strong> " + esc(label) +
+          " is configured. Photos and lab reports are sent to the configured provider for analysis and saved to your local database.";
       } else {
         banner.className = "state state--warn";
         banner.innerHTML = "<strong>Real AI analysis is unavailable.</strong> " + esc(d.ai_reason) +
@@ -282,7 +320,7 @@
       if (note) {
         note.className = "state" + (d.ai_available ? " state--ok" : " state--warn");
         note.innerHTML = d.ai_available
-          ? "Gemini is configured. Uploads are analysed by Google and the result is stored locally."
+          ? esc(label) + " is configured. Uploads are analysed by the configured provider and the result is stored locally."
           : "<strong>Real AI analysis is unavailable.</strong> " + esc(d.ai_reason) +
             " The Analyse button stays disabled; no placeholder values are produced.";
       }
@@ -399,8 +437,8 @@
     $("#h-sos-readiness").textContent = contacts.length ? contacts.length + " contacts" : "No contacts";
     $("#h-sos-readiness").className = "pill " + (contacts.length ? "green" : "amber");
     $("#h-sos-summary").textContent = contacts.length
-      ? "A simulated alert updates the status of your " + contacts.length + " saved contact(s) locally. Nothing is sent."
-      : "No emergency contacts are configured. Add them on the Contacts page. Alerts remain local simulations.";
+      ? "An emergency alert updates the status of your " + contacts.length + " saved contact(s) locally. If a webhook is configured it is notified."
+      : "No emergency contacts are configured. Add them on the Contacts page. Alerts stay local until a webhook is set.";
   }
 
   /* ------------------------------------------------------------------ food */
@@ -721,14 +759,14 @@
       result.innerHTML = stateNote("error", "Select a real nearby facility from the Medical Network list first. No hospital is assumed.");
       return;
     }
-    if (!window.confirm("Record a simulated emergency alert?\n\nThis writes to your local database only. No message is sent and no ambulance is dispatched.")) {
+    if (!window.confirm("Record an emergency alert?\n\nThis creates a genuine local record with your real GPS location. If an SMS webhook is configured, the alert will be delivered via webhook. Otherwise the alert stays local.")) {
       return;
     }
     var button = $("#h-sos-confirm");
     button.disabled = true;
-    result.innerHTML = loadingNote("Recording the simulated alert…");
+    result.innerHTML = loadingNote("Recording the emergency alert…");
     Api.emergencyDispatch({
-      reason: "SIMULATED SOS from dashboard",
+      reason: "EMERGENCY ALERT from dashboard",
       user_lat: app.userPos.lat,
       user_lng: app.userPos.lng,
       hosp_lat: app.selectedFacility.lat,
@@ -736,12 +774,13 @@
       hosp_name: app.selectedFacility.name
     }).then(function (data) {
       result.innerHTML = stateNote("warn",
-        "<strong>Simulation complete.</strong> " + esc(data.notice) +
+        "<strong>Emergency alert recorded.</strong> " + esc(data.notice) +
         '<br><br><span class="small">Contacts updated: ' + (data.dispatched || []).length +
-        " · message sent: " + (data.message_sent ? "yes" : "no") + "</span>" +
+        " · webhook accepted: " + (data.webhook_accepted ? "yes" : "no") +
+        " · delivery confirmed: " + (data.delivery_confirmed ? "yes" : "no") + "</span>" +
         '<pre style="white-space:pre-wrap;font-size:11px;margin-top:10px;color:var(--muted)">' +
         esc(data.message_text || "") + "</pre>");
-      toast("Simulated alert recorded locally. Nothing was sent.", "warn");
+      toast(data.webhook_accepted ? "Webhook accepted the notification." : "No external notification was sent.", data.webhook_accepted ? "ok" : "warn");
       loadState();
     }).catch(function (error) {
       result.innerHTML = stateNote("error", esc(error.message));
@@ -811,10 +850,45 @@
 
   /* -------------------------------------------------------------- settings */
 
+  function providerLabel(provider) {
+    if (provider === "freellmapi") return "FreeLLMAPI";
+    if (provider === "deepseek") return "DeepSeek";
+    return "Gemini";
+  }
+
+  function currentProvider() {
+    var select = $("#h-provider-select");
+    return (select && select.value) || (app.data && app.data.provider) || "gemini";
+  }
+
+  function syncProviderFields() {
+    var provider = currentProvider();
+    var gemini = $("#h-gemini-key");
+    var freellmKey = $("#h-freellm-key");
+    var freellmBase = $("#h-freellm-base");
+    var freellmModel = $("#h-freellm-model");
+    if (gemini) gemini.style.display = provider === "gemini" ? "" : "none";
+    if (freellmKey) freellmKey.style.display = provider === "freellmapi" ? "" : "none";
+    if (freellmBase) freellmBase.style.display = provider === "freellmapi" ? "" : "none";
+    if (freellmModel) freellmModel.style.display = provider === "freellmapi" ? "" : "none";
+
+    var hint = $("#h-key-hint");
+    if (hint) {
+      var label = providerLabel(provider);
+      var hasKey = provider === "gemini"
+        ? Boolean(app.data && app.data.has_gemini_key)
+        : Boolean(app.data && app.data.has_freellm_key);
+      hint.textContent = provider === "deepseek"
+        ? "DeepSeek keys are environment-only (DEEPSEEK_API_KEY); nothing is stored here."
+        : (hasKey ? "A " + label + " key is saved. Leave the field blank to keep it."
+                  : "No " + label + " key saved yet.");
+    }
+  }
+
   function renderSettings() {
     var d = app.data;
     var provider = d.provider || "gemini";
-    var providerLabel = provider === "deepseek" ? "DeepSeek" : "Gemini";
+    var label = providerLabel(provider);
     var model = d.model || "";
     var pill = $("#h-ai-pill");
     pill.className = "pill " + (d.ai_available ? "green" : "amber");
@@ -822,11 +896,20 @@
     $("#h-ai-status").className = "state" + (d.ai_available ? " state--ok" : " state--warn");
     $("#h-ai-status").innerHTML =
       "<strong>" + (d.ai_available
-        ? providerLabel + " is configured" + (model ? " (" + esc(model) + ")" : "") + "."
+        ? label + " is configured" + (model ? " (" + esc(model) + ")" : "") + "."
         : "Real AI analysis is unavailable.") + "</strong><br>" +
       esc(d.ai_reason) +
       "<br><span class=\"small\">provider package: " + (d.genai_installed ? "yes" : "no") +
       " · key stored: " + (d.has_api_key ? "yes" : "no") + "</span>";
+
+    var select = $("#h-provider-select");
+    if (select && document.activeElement !== select) select.value = provider;
+    var base = $("#h-freellm-base");
+    if (base && document.activeElement !== base) base.value = d.freellm_base_url || "";
+    var modelInput = $("#h-freellm-model");
+    if (modelInput && document.activeElement !== modelInput) modelInput.value = d.freellm_model || "";
+    syncProviderFields();
+
     var webhookInput = $("#h-sms-webhook");
     if (webhookInput && document.activeElement !== webhookInput) {
       webhookInput.value = d.sms_webhook || "";
@@ -838,35 +921,36 @@
     $("#h-server-time").textContent = fmtDate(d.server_time, true);
   }
 
-  function saveSettings() {
-    var button = $("#h-save-settings");
-    button.disabled = true;
-    Api.saveSettings({
-      sms_webhook: $("#h-sms-webhook").value.trim(),
-      auto_open_wa: $("#h-auto-wa").checked
-    }).then(function () {
-      toast("Messaging settings saved to the local database.", "ok");
-      return loadState();
-    }).catch(function (error) {
-      toast(error.message, "error");
-    }).finally(function () {
-      button.disabled = false;
-    });
-  }
-
   function saveApiKey() {
-    var input = $("#h-gemini-key");
-    var key = input.value.trim();
-    if (!key) {
-      toast("Paste a Gemini API key first.", "warn");
-      input.focus();
+    var provider = currentProvider();
+    var label = providerLabel(provider);
+    var keyInput = provider === "freellmapi" ? $("#h-freellm-key") : $("#h-gemini-key");
+    var key = keyInput ? keyInput.value.trim() : "";
+
+    if (provider === "deepseek") {
+      toast("DeepSeek keys are environment-only; set DEEPSEEK_API_KEY on the server.", "warn");
       return;
     }
+    if (!key) {
+      toast("Paste a " + label + " API key first.", "warn");
+      if (keyInput) keyInput.focus();
+      return;
+    }
+
+    var payload = { provider: provider };
+    if (provider === "gemini") {
+      payload.gemini_key = key;
+    } else {
+      payload.freellm_key = key;
+      payload.freellm_base_url = ($("#h-freellm-base") || {}).value || "";
+      payload.freellm_model = ($("#h-freellm-model") || {}).value || "";
+    }
+
     var button = $("#h-save-key");
     button.disabled = true;
-    Api.saveSettings({ gemini_key: key }).then(function () {
-      input.value = "";
-      return verifyStoredKey();
+    Api.saveSettings(payload).then(function () {
+      keyInput.value = "";
+      return verifyStoredKey(provider);
     }).then(function (result) {
       toast(result.message, result.valid ? "ok" : "error");
       return loadState();
@@ -878,11 +962,12 @@
   }
 
   function testApiKey() {
-    var input = $("#h-gemini-key");
+    var provider = currentProvider();
+    var keyInput = provider === "freellmapi" ? $("#h-freellm-key") : $("#h-gemini-key");
     var button = $("#h-test-key");
     button.disabled = true;
-    toast("Checking the key with Google…");
-    Api.verifyApiKey(input.value.trim()).then(function (result) {
+    toast("Checking the key with " + providerLabel(provider) + "…");
+    Api.verifyApiKey(keyInput ? keyInput.value.trim() : "", provider).then(function (result) {
       toast(result.message, result.valid ? "ok" : "error");
       return loadState();
     }).catch(function (error) {
@@ -892,8 +977,8 @@
     });
   }
 
-  function verifyStoredKey() {
-    return Api.verifyApiKey("").catch(function (error) {
+  function verifyStoredKey(provider) {
+    return Api.verifyApiKey("", provider || currentProvider()).catch(function (error) {
       return { valid: false, message: error.message };
     });
   }
@@ -933,14 +1018,16 @@
   }
 
   function resetApiKey() {
-    if (!window.confirm("Clear the Gemini API key stored in the local database? A server-side GEMINI_API_KEY is not affected.")) {
+    var provider = currentProvider();
+    if (!window.confirm("Clear the stored " + providerLabel(provider) + " key from the local database? A server-side environment key is not affected.")) {
       return;
     }
     var button = $("#h-reset-key");
     button.disabled = true;
-    Api.resetApiKey().then(function (result) {
+    Api.resetApiKey(provider).then(function (result) {
       $("#h-gemini-key").value = "";
-      toast(result.message || "Stored Gemini API key cleared.", "ok");
+      $("#h-freellm-key").value = "";
+      toast(result.message || "Stored API key cleared.", "ok");
       return loadState();
     }).catch(function (error) {
       toast(error.message, "error");
@@ -951,25 +1038,66 @@
 
   /* --------------------------------------------------------------- binding */
 
+  function showUploadProgress(prefix, label) {
+    var host = $("#" + prefix + "-progress");
+    if (host) host.hidden = false;
+    var bar = $("#" + prefix + "-progress-bar");
+    if (bar) bar.style.width = "0%";
+    var text = $("#" + prefix + "-progress-text");
+    if (text) text.textContent = label || "Uploading…";
+  }
+
+  function updateUploadProgress(prefix, loaded, total) {
+    var text = $("#" + prefix + "-progress-text");
+    if (!total) {
+      if (text) text.textContent = "Uploading…";
+      return;
+    }
+    var pct = Math.min(100, Math.round((loaded / total) * 100));
+    var bar = $("#" + prefix + "-progress-bar");
+    if (bar) bar.style.width = pct + "%";
+    if (text) text.textContent = "Uploading… " + pct + "%";
+  }
+
+  function hideUploadProgress(prefix) {
+    var host = $("#" + prefix + "-progress");
+    if (host) host.hidden = true;
+  }
+
+  var foodToken = 0;
+  var foodController = null;
+
   function setFoodFile(file) {
     if (!file) return;
-    if (["image/jpeg", "image/png", "image/webp"].indexOf(file.type) === -1) {
-      toast("Unsupported file type. Use JPEG, PNG or WebP.", "error");
+    if (ALLOWED_IMAGE_TYPES.indexOf(file.type) === -1) {
+      toast("Unsupported file type. Use JPEG, PNG, WebP, GIF, BMP or TIFF.", "error");
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      toast("That image is " + fmtBytes(file.size) + "; the limit is 10 MB.", "error");
+    if (file.size > IMAGE_UPLOAD_LIMIT) {
+      toast("That image is " + fmtBytes(file.size) + "; the limit is 1 GB.", "error");
       return;
     }
-    app.foodFile = file;
-    if (app.foodUrl) URL.revokeObjectURL(app.foodUrl);
-    app.foodUrl = URL.createObjectURL(file);
-    $("#h-food-preview-image").src = app.foodUrl;
-    $("#h-food-preview-image").classList.add("visible");
-    $("#h-food-filename").textContent = file.name;
-    $("#h-food-filesize").textContent = fmtBytes(file.size) + " · preview only";
-    $("#h-food-preview").classList.add("visible");
-    $("#h-food-analyse").disabled = !app.data || !app.data.ai_available;
+    var token = ++foodToken;
+    $("#h-food-analyse").disabled = true;
+    $("#h-food-filesize").textContent = file.size > CLIENT_DECODE_LIMIT
+      ? "Large photo — the server will resize it…"
+      : "Optimising photo…";
+    prepareForUpload(file).then(function (prepared) {
+      if (token !== foodToken) return;
+      app.foodFile = prepared;
+      if (app.foodUrl) URL.revokeObjectURL(app.foodUrl);
+      app.foodUrl = URL.createObjectURL(prepared);
+      $("#h-food-preview-image").src = app.foodUrl;
+      $("#h-food-preview-image").classList.add("visible");
+      $("#h-food-filename").textContent = prepared.name || file.name;
+      $("#h-food-filesize").textContent = fmtBytes(prepared.size) + " · preview only";
+      $("#h-food-preview").classList.add("visible");
+      $("#h-food-analyse").disabled = !app.data || !app.data.ai_available;
+    }).catch(function (error) {
+      if (token !== foodToken) return;
+      app.foodFile = null;
+      toast(error.message, "error");
+    });
   }
 
   function bindFood() {
@@ -990,50 +1118,89 @@
       if (!app.foodFile) { toast("Choose a photo first.", "error"); return; }
 
       foodInFlight = true;
+      var controller = new AbortController();
+      foodController = controller;
       button.disabled = true;
+      showUploadProgress("h-food", "Uploading photo…");
       $("#h-food-result-note").textContent = "Analysing…";
       host.className = "";
       host.innerHTML = loadingNote("Analysing the photo with real AI…");
 
-      Api.scanFood(app.foodFile).then(function (result) {
+      Api.scanFood(app.foodFile, undefined, {
+        signal: controller.signal,
+        onProgress: function (loaded, total) {
+          updateUploadProgress("h-food", loaded, total);
+        }
+      }).then(function (result) {
         renderFoodResult(result);
         toast("Meal analysed and saved.", "ok");
         loadState();
       }).catch(function (error) {
+        if (controller.signal.aborted) {
+          toast("Upload cancelled.", "warn");
+          return;
+        }
         var info = describeError(error);
         $("#h-food-result-note").textContent = "Not analysed";
         showError(host, info.message, info.retryable ? runFoodScan : null, "Retry analysis");
         toast(info.message, "error");
       }).finally(function () {
         foodInFlight = false;
+        foodController = null;
+        hideUploadProgress("h-food");
         button.disabled = !app.data || !app.data.ai_available;
       });
     }
 
     $("#h-food-analyse").addEventListener("click", runFoodScan);
+    var foodCancel = $("#h-food-cancel");
+    if (foodCancel) {
+      foodCancel.addEventListener("click", function () {
+        if (foodController) foodController.abort();
+      });
+    }
   }
 
   function bindLabs() {
     var date = $("#h-lab-date");
     if (date) date.value = new Date().toISOString().slice(0, 10);
 
+    var labToken = 0;
+    var labController = null;
+
     $("#h-lab-input").addEventListener("change", function (event) {
       var file = event.target.files && event.target.files[0];
       if (!file) return;
-      var allowed = ["application/pdf", "image/jpeg", "image/png", "image/webp"];
+      var allowed = ALLOWED_IMAGE_TYPES.concat(["application/pdf"]);
       if (allowed.indexOf(file.type) === -1) {
-        toast("Unsupported file type. Use PDF, JPEG, PNG or WebP.", "error");
+        toast("Unsupported file type. Use PDF, JPEG, PNG, WebP, GIF, BMP or TIFF.", "error");
         return;
       }
-      if (file.size > 10 * 1024 * 1024) {
-        toast("That file is " + fmtBytes(file.size) + "; the limit is 10 MB.", "error");
+      var isPdf = file.type === "application/pdf";
+      var limit = isPdf ? PDF_UPLOAD_LIMIT : IMAGE_UPLOAD_LIMIT;
+      if (file.size > limit) {
+        toast("That file is " + fmtBytes(file.size) + "; the limit is 1 GB.", "error");
         return;
       }
-      app.labFile = file;
+      var token = ++labToken;
+      $("#h-lab-analyse").disabled = true;
       $("#h-lab-filename").textContent = file.name;
-      $("#h-lab-filesize").textContent = fmtBytes(file.size) + " · selected locally";
+      $("#h-lab-filesize").textContent = isPdf ? fmtBytes(file.size) + " · selected locally"
+        : (file.size > CLIENT_DECODE_LIMIT ? "Large image — the server will resize it…"
+                                           : "Optimising report…");
       $("#h-lab-preview").classList.add("visible");
-      $("#h-lab-analyse").disabled = !app.data || !app.data.ai_available;
+      var ready = isPdf ? Promise.resolve(file) : prepareForUpload(file);
+      ready.then(function (prepared) {
+        if (token !== labToken) return;
+        app.labFile = prepared;
+        $("#h-lab-filename").textContent = prepared.name || file.name;
+        $("#h-lab-filesize").textContent = fmtBytes(prepared.size) + " · selected locally";
+        $("#h-lab-analyse").disabled = !app.data || !app.data.ai_available;
+      }).catch(function (error) {
+        if (token !== labToken) return;
+        app.labFile = null;
+        toast(error.message, "error");
+      });
     });
 
     var labInFlight = false;
@@ -1045,18 +1212,35 @@
       if (!app.labFile) { toast("Choose a report first.", "error"); return; }
 
       labInFlight = true;
+      var controller = new AbortController();
+      labController = controller;
       button.disabled = true;
+      showUploadProgress("h-lab", "Uploading report…");
       $("#h-lab-result-note").textContent = "Reading…";
       host.className = "";
       host.innerHTML = loadingNote("Reading the report with real AI…");
 
-      Api.analyzeLab(app.labFile, $("#h-lab-date").value || new Date().toISOString().slice(0, 10))
+      Api.analyzeLab(
+        app.labFile,
+        $("#h-lab-date").value || new Date().toISOString().slice(0, 10),
+        undefined,
+        {
+          signal: controller.signal,
+          onProgress: function (loaded, total) {
+            updateUploadProgress("h-lab", loaded, total);
+          }
+        }
+      )
         .then(function (parsed) {
           renderLabResult(parsed);
           toast("Report analysed and saved.", "ok");
           loadState();
         })
         .catch(function (error) {
+          if (controller.signal.aborted) {
+            toast("Upload cancelled.", "warn");
+            return;
+          }
           var info = describeError(error);
           $("#h-lab-result-note").textContent = "Not analysed";
           showError(host, info.message, info.retryable ? runLabScan : null, "Retry reading the report");
@@ -1064,11 +1248,19 @@
         })
         .finally(function () {
           labInFlight = false;
+          labController = null;
+          hideUploadProgress("h-lab");
           button.disabled = !app.data || !app.data.ai_available;
         });
     }
 
     $("#h-lab-analyse").addEventListener("click", runLabScan);
+    var labCancel = $("#h-lab-cancel");
+    if (labCancel) {
+      labCancel.addEventListener("click", function () {
+        if (labController) labController.abort();
+      });
+    }
   }
 
   function bindNetwork() {
@@ -1091,7 +1283,7 @@
       app.selectedFacility = list[index] || null;
       renderFacilityList();
       renderSos();
-      toast(app.selectedFacility ? app.selectedFacility.name + " selected for the SOS simulation." : "Selection cleared.", "ok");
+      toast(app.selectedFacility ? app.selectedFacility.name + " selected for emergency alert." : "Selection cleared.", "ok");
     });
   }
 
@@ -1102,8 +1294,8 @@
       var open = actions.classList.toggle("visible");
       sos.setAttribute("aria-expanded", open ? "true" : "false");
       $("#h-sos-notice").textContent = open
-        ? "These controls write to your local database only. Nothing is sent."
-        : "Press SOS to reveal the simulation controls.";
+        ? "These controls create a genuine local alert. If an SMS webhook is configured, the alert is delivered via webhook."
+        : "Press SOS to reveal the emergency alert controls.";
     });
     $("#h-sos-confirm").addEventListener("click", recordAlert);
     $("#h-sos-cancel").addEventListener("click", function () {
@@ -1111,6 +1303,20 @@
         toast("Contact statuses reset to standby.", "ok");
         return loadState();
       }).catch(function (error) { toast(error.message, "error"); });
+    });
+  }
+
+  function saveSettings() {
+    var payload = {
+      provider: currentProvider(),
+      sms_webhook: $("#h-sms-webhook").value,
+      auto_open_wa: $("#h-auto-wa").checked
+    };
+    Api.saveSettings(payload).then(function () {
+      toast("Messaging settings saved.", "ok");
+      return loadState();
+    }).catch(function (error) {
+      toast(error.message, "error");
     });
   }
 
@@ -1122,6 +1328,14 @@
     $("#h-reset-key").addEventListener("click", resetApiKey);
     $("#h-save-contacts").addEventListener("click", saveContacts);
 
+    var providerSelect = $("#h-provider-select");
+    if (providerSelect) {
+      providerSelect.addEventListener("change", function () {
+        syncProviderFields();
+        toast("Provider selected. Press Save key to store the choice.", "warn");
+      });
+    }
+
     var contrast = $("#h-contrast-toggle");
     contrast.addEventListener("click", function () {
       var on = document.body.classList.toggle("high-contrast");
@@ -1132,7 +1346,7 @@
     $("#h-notifications").addEventListener("click", function () {
       if (!app.data) { toast("The server has not responded yet.", "error"); return; }
       toast(app.data.ai_available
-        ? "Live AI mode: Gemini is configured."
+        ? "Live AI mode: " + providerLabel(app.data.provider) + " is configured."
         : "Real AI analysis is unavailable. " + app.data.ai_reason, app.data.ai_available ? "ok" : "warn");
     });
   }

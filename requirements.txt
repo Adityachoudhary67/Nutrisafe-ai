@@ -6,6 +6,11 @@ uvicorn==0.55.0
 pydantic==2.14.4
 python-multipart==0.0.34
 
+# Large-image and PDF processing. Pillow is built from source on Termux after
+# installing libjpeg-turbo, libpng and libwebp with pkg.
+pillow==13.0.0
+pypdf==7.2.0
+
 # Real Gemini 2.5 Flash food and lab analysis.
 # A valid GEMINI_API_KEY (or a key saved in Settings) is still required.
 google-genai==3.6.1

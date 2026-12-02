@@ -120,23 +120,108 @@
         timeout: options.timeout
       });
     },
+    // Multipart uploads use XMLHttpRequest because fetch() cannot report
+    // upload progress. ``options.onProgress(loaded, total)`` is called while
+    // the body is sent, and ``options.signal`` aborts the request.
+    upload: function (path, formData, options) {
+      options = options || {};
+      return new Promise(function (resolve, reject) {
+        var xhr = new XMLHttpRequest();
+        var settled = false;
+        var timedOut = false;
+        var timer = setTimeout(function () {
+          timedOut = true;
+          xhr.abort();
+        }, options.timeout || 900000);
+
+        function settle(fn, value) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn(value);
+        }
+
+        function payloadOf() {
+          var raw = xhr.responseText || "";
+          if (!raw) return null;
+          try {
+            return JSON.parse(raw);
+          } catch (error) {
+            return raw;
+          }
+        }
+
+        xhr.open("POST", path, true);
+        xhr.responseType = "text";
+        xhr.setRequestHeader("Accept", "application/json");
+
+        if (xhr.upload && typeof options.onProgress === "function") {
+          xhr.upload.onprogress = function (event) {
+            if (event.lengthComputable) {
+              options.onProgress(event.loaded, event.total);
+            }
+          };
+        }
+
+        xhr.onload = function () {
+          var payload = payloadOf();
+          if (xhr.status >= 200 && xhr.status < 300) {
+            settle(resolve, payload);
+            return;
+          }
+          var detail = payload && payload.detail !== undefined ? payload.detail : payload;
+          var message = describeDetail(detail) ||
+            ("Upload failed with status " + xhr.status + ".");
+          settle(reject, ApiError(message, xhr.status, detail));
+        };
+
+        xhr.onerror = function () {
+          settle(reject, ApiError("Cannot reach the NutriSafe server. Check that it is running.", 0));
+        };
+
+        xhr.onabort = function () {
+          settle(reject, ApiError(
+            timedOut
+              ? "The upload timed out before the server answered. Check the connection and try again."
+              : "Upload cancelled.",
+            0
+          ));
+        };
+
+        if (options.signal) {
+          if (options.signal.aborted) {
+            xhr.abort();
+            return;
+          }
+          options.signal.addEventListener("abort", function () {
+            xhr.abort();
+          }, { once: true });
+        }
+
+        xhr.send(formData);
+      });
+    },
     state: function () {
       return request("/api/state");
     },
-    scanFood: function (file, apiKey) {
+    scanFood: function (file, apiKey, options) {
       var data = new FormData();
       data.append("image", file);
-      if (apiKey) data.append("api_key", apiKey);
-      // Must stay above NUTRISAFE_AI_BUDGET_SECONDS (70 s) so the browser
-      // never gives up before the server has finished retrying.
-      return request("/api/scan-food", { method: "POST", body: data, timeout: 90000 });
+      if (apiKey && apiKey.trim()) data.append("api_key", apiKey);
+      // A 1 GiB upload plus server processing needs a generous ceiling; the
+      // server still enforces its own AI budget.
+      return api.upload("/api/scan-food", data, Object.assign({
+        timeout: 900000
+      }, options || {}));
     },
-    analyzeLab: function (file, reportDate, apiKey) {
+    analyzeLab: function (file, reportDate, apiKey, options) {
       var data = new FormData();
       data.append("report_file", file);
       data.append("report_date", reportDate);
-      if (apiKey) data.append("api_key", apiKey);
-      return request("/api/analyze-lab", { method: "POST", body: data, timeout: 120000 });
+      if (apiKey && apiKey.trim()) data.append("api_key", apiKey);
+      return api.upload("/api/analyze-lab", data, Object.assign({
+        timeout: 1200000
+      }, options || {}));
     },
     nearbyMedical: function (lat, lng) {
       var query = "?lat=" + encodeURIComponent(lat) + "&lng=" + encodeURIComponent(lng);
@@ -159,14 +244,19 @@
         body: JSON.stringify(payload)
       });
     },
-    resetApiKey: function () {
-      return request("/api/reset-api-key", { method: "POST" });
+    resetApiKey: function (provider) {
+      return request("/api/reset-api-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: provider || "" }),
+        timeout: 40000
+      });
     },
-    verifyApiKey: function (apiKey) {
+    verifyApiKey: function (apiKey, provider) {
       return request("/api/verify-api-key", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ api_key: apiKey || "" }),
+        body: JSON.stringify({ api_key: apiKey || "", provider: provider || "" }),
         timeout: 40000
       });
     },

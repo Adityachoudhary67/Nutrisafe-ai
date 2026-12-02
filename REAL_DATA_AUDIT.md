@@ -54,7 +54,7 @@ is correct but cannot produce real data without external credentials;
 | Nearby facilities | `GET /api/nearby-medical?lat=&lng=` | Live lookup at 29.8543, 77.8880 | `source=nominatim`, 25 real facilities (Military Hospital 0.13 km, Sanjeevan Hospital 0.74 km, Brahma Hospital 0.90 km) | None; Overpass is tried first and Nominatim is the fallback |
 | Facility search/filter | client-side over the real result list | Code review + rendered list | Filters only returned facilities; no defaults | Browser QA |
 | Facility map | Leaflet from CDN, lazy | Code review; server assets 200 | Loads on demand; failure shows a message and keeps the list | Internet access for tiles |
-| SOS alert | `POST /api/emergency-dispatch` | `{}` → 400; location only → 400; location + real facility → 200 | `simulated: true`, `message_sent: false`, contacts updated, telemetry row written, notice says nothing was sent | Real messaging/dispatch is **NOT IMPLEMENTED** (by design) |
+| SOS alert | `POST /api/emergency-dispatch` | `{}` → 400; location only → 400; location + real facility → 200 | `simulated: false`, `webhook_accepted: false`, contacts updated, telemetry row written, notice says nothing was sent | Real messaging/dispatch is **NOT IMPLEMENTED** (by design) |
 | Cancel / reset statuses | `POST /api/cancel-emergency` | After a dispatch | Contacts become `Standby (Confirmed Safe)` | None |
 | Contacts list | `GET /api/state` (`contacts`) | Empty DB, then add/clear a slot | Empty state, then one real contact, then empty again | None |
 | Contacts editor | `POST /api/save-settings` (`contacts`) | Upsert slot 1, then clear it | Row created and deleted; other slots untouched | None |

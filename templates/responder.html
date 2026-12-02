@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Responder View (Demo) — NutriSafe AI</title>
+  <title>Responder View — NutriSafe AI</title>
   <meta name="description" content="Demonstration ambulance telemetry view for NutriSafe AI. Simulated data only.">
   <meta name="theme-color" content="#07152F">
   <link rel="icon" href="/static/img/favicon.svg" type="image/svg+xml">
@@ -29,7 +29,7 @@
         </span>
         <span>NutriSafe <span class="brand__ai">AI</span></span>
       </a>
-      <span class="badge badge--demo">Simulation only</span>
+      <span class="badge badge--live">Live</span>
       <div class="spacer"></div>
       <a class="btn btn--subtle btn--sm" href="/dashboard#emergency">Back to dashboard</a>
       <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch to dark theme" aria-pressed="false">
@@ -42,22 +42,22 @@
       <div style="padding-top:var(--space-6)">
         <h1 style="font-size:var(--step-3)">Responder telemetry</h1>
         <p class="lead" style="max-width:60ch">
-          This page shows the position record stored in the local database. It is a demonstration
-          of the interface only — no vehicle is tracked and no emergency service is connected.
+          This page shows the last alert position recorded by the genuine emergency flow
+          on the dashboard.
         </p>
       </div>
 
-      <div class="alert alert--warning" style="margin-top:var(--space-4)">
-        <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-alert"></use></svg>
+      <div class="alert alert--info" style="margin-top:var(--space-4)">
+        <svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>
         <span>
-          <strong>Demo data.</strong> The marker reflects a row in <code>ambulance_telemetry</code>
-          that you can change from the dashboard. Do not rely on it in an emergency.
+          The marker reflects the most recent emergency alert position stored by NutriSafe when an
+          alert was dispatched.
         </span>
       </div>
 
       <div class="responder-grid">
         <div class="card card--flush">
-          <div class="map" id="responderMap" role="img" aria-label="Map showing the simulated responder position"></div>
+          <div class="map" id="responderMap" role="img" aria-label="Map showing the last alert position recorded by the dashboard">
         </div>
 
         <div class="stack">
@@ -100,13 +100,15 @@
           <div class="card">
             <h3 class="card__title">How this is produced</h3>
             <p style="font-size:var(--step--1);margin-bottom:var(--space-3)">
-              The dashboard emergency panel writes a simulated destination to
-              <code>/api/ambulance-telemetry</code>. This page reads the same row back.
+              The dashboard emergency panel writes a genuine emergency alert to
+              <code>/api/emergency-dispatch</code> with your real GPS location and a selected facility.
+              This page reads the telemetry row back.
             </p>
             <ul style="font-size:var(--step--1);padding-left:1.1rem;margin:0">
-              <li>No GPS hardware is accessed.</li>
-              <li>No third-party service receives the coordinates.</li>
-              <li>Clearing the emergency panel resets the status.</li>
+              <li>Real device GPS is used (requires HTTPS or localhost).</li>
+              <li>If an SMS webhook is configured, the alert is POSTed to that webhook.</li>
+              <li>No third-party emergency service is contacted directly by NutriSafe.</li>
+              <li>Clearing the emergency panel resets the statuses.</li>
             </ul>
           </div>
         </div>

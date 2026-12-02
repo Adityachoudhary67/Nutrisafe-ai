@@ -98,6 +98,20 @@ provider SDK directly.
 Rules enforced here: no silent model substitution, no retry on a permanent
 error, no invented content when a provider fails.
 
+### 2.1c `uploads.py` and `media.py`
+
+The upload pipeline is split from the routes so it can be tested without a
+provider.
+
+| Module | Responsibility |
+|---|---|
+| `uploads.py` | Validate the declared type, sniff magic bytes, stream 1 MiB chunks to a per-request temp directory, enforce the 1 GiB acceptance limit and free-space floor, return an `UploadedFile`, and clean up partial files on every error path |
+| `media.py` | `process_image`: Pillow decode with EXIF orientation, pixel ceiling, 1600 px resize, JPEG re-encode; `extract_pdf_text`: pypdf page-by-page extraction with page/time/character/AI-context limits |
+
+Both modules raise `HTTPException` (directly or via `MediaError`) with stable
+codes, so a failed upload never reaches a provider and never leaves temp files
+behind.
+
 ### 2.2 SQLite
 
 The database file defaults to `nutrisafe_master.db` next to `nutrisafeee.py`.
@@ -132,14 +146,16 @@ retained for rollback; it is not the supported dashboard.
 
 ```text
 Browser ──multipart image──▶ FastAPI
-                              ├─ read upload: type, 10 MB limit
                               ├─ resolve key (request → DB → env)
                               ├─ if no key or provider package missing → 503 ai_unavailable
-                              ├─ magic-byte check of the actual bytes → 400 invalid_file
+                              ├─ stream upload to a per-request temp dir:
+                              │    type + 1 GiB limit + magic bytes
+                              ├─ Pillow: EXIF orientation, 1600 px, JPEG 0.85
                               ├─ ai_providers.generate_json (deadline budget + retries)
                               ├─ validate the 7 required keys → 502 ai_incomplete
                               ├─ empty food_items → 422 food_not_identified
                               ├─ INSERT INTO meals (+ analysis_json, confidence)
+                              ├─ remove the temp dir (success, failure or timeout)
                               └─ 200 honest schema + derived aliases, saved: true
 ```
 
@@ -180,21 +196,40 @@ Successful responses are cached for 5 minutes per rounded coordinate;
 failures for 60 seconds. A failure returns `source: "unavailable"`, an empty
 list, an `error` and a `hint` — never placeholder facilities.
 
-### 3.4 Emergency simulation — `POST /api/emergency-dispatch`
+### 3.4 Emergency alert — `POST /api/emergency-dispatch`
 
 The client must supply a real device location **and** a facility selected from
-the live lookup. The server:
+the live OpenStreetMap lookup. The server:
 
 1. rejects missing location (`400 location_required`);
 2. rejects a missing facility (`400 facility_required`);
-3. builds a human-readable simulation message containing both map links;
-4. updates `contacts.last_status` for every configured contact;
-5. upserts the single `ambulance_telemetry` row with the facility position;
-6. returns `simulated: true` and `message_sent: false`.
+3. builds a human-readable alert message containing both map links;
+4. updates `contacts.last_status` for every configured contact, setting the
+   status to reflect the notification outcome:
+   - `Webhook accepted (HH:MM:SS)` — webhook endpoint responded with `2xx`.
+   - `Webhook failed (HH:MM:SS)` — webhook configured but failed (non-2xx or network error).
+   - `Alert created (HH:MM:SS)` — no webhook configured.
+5. upserts the single `ambulance_telemetry` row with the user's location and
+   facility, and records the delivery status (`webhook_accepted`,
+   `webhook_failed`, or `alert_created`);
+6. returns `simulated: false`, `webhook_accepted` (boolean),
+   `delivery_confirmed` (boolean — only true with actual delivery receipt from SMS provider),
+   the `dispatched` array with per-contact statuses, and a `notice`
+   summarising the outcome.
 
-No WhatsApp message, SMS, phone call, or dispatch request is made. The
-`/responder` page reads the same row and labels it as simulated. With no row it
-returns `404 no_telemetry` and the page shows “No telemetry”.
+**No WhatsApp message, SMS, phone call or dispatch request is made by the app
+itself.** There is no integration with emergency services. A configured
+`sms_webhook` URL can forward the alert message to a third-party service; the
+response records whether the webhook responded successfully (`2xx`) or failed.
+If no webhook is configured, the alert is local-only and both `webhook_accepted` and
+`delivery_confirmed` are `false`.
+
+### 3.5 Telemetry
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/ambulance-telemetry` | Reads the single telemetry row and returns its status. |
+| `POST /api/cancel-emergency` | Resets contact statuses to "Standby (Confirmed Safe)" and the telemetry row status to "Standby". |
 
 ### 3.5 State and settings
 
@@ -338,11 +373,31 @@ integration. That is a core design rule, not a fallback.
   messages; `ai_providers.redact()` strips them as a second line of defence.
 - **The `sms_webhook` value is returned by `/api/state`** so the settings form
   can display it. Treat it as a secret and do not expose the server publicly.
-- **Uploads are validated** three ways before any provider call: declared
-  content type, a 10 MB limit, and magic-byte inspection of the actual bytes
-  (so a renamed executable cannot be uploaded as a PNG or PDF). Files are
-  handled in memory; no temporary file is written to disk. There is no
-  antivirus scanning.
+
+The emergency alert supports an optional outbound webhook notification. The
+webhook is a plain POST target (`application/x-www-form-urlencoded` with
+`message` and `source` fields), sent with a 10-second timeout. The app records
+`webhook_accepted` when the webhook responds with a `2xx` status; any other
+outcome leaves the alert in `webhook_failed`. `delivery_confirmed` remains
+`false` because no provider-side delivery receipt is tracked yet.
+- **Uploads are validated** before any provider call: declared content type,
+  a 1 GiB acceptance limit per file, and magic-byte inspection of the actual
+  bytes (so a renamed executable cannot be uploaded as a PNG or PDF). Files are
+  streamed in 1 MiB chunks into a per-request temporary directory; the read
+  stops as soon as the limit is crossed, so an oversized upload is never fully
+  buffered or held in RAM.
+- **The 1 GiB limit is an acceptance limit, not an AI request size.** Images are
+  resized to a 1600 px JPEG (at most 8 MB) and PDFs are reduced to extracted
+  text (at most 60k characters) before the provider call. A provider never
+  receives the original file.
+- **PDFs are processed page by page** with independent page, time, extracted
+  text and AI-context limits. Scanned PDFs without a text layer are rejected
+  with `pdf_no_text`; there is no OCR. HEIC/HEIF is unsupported.
+- **Temporary files are removed** after success, failure, timeout or
+  cancellation. Each request gets its own directory, so a worker thread that
+  outlives a cancellation cannot leave files behind. Insufficient disk space is
+  reported as `507 insufficient_storage`.
+- **No antivirus scanning** is performed.
 - **Lab text is scrubbed of PII** (`scrub_pii()`) before it is stored or
   returned: patient-name labels, dates of birth, record numbers, e-mail
   addresses and phone numbers. Reported test values are preserved exactly.

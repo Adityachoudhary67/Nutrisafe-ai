@@ -303,7 +303,7 @@ Analyse a food photo with the configured provider and save the result.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `image` | file | yes | JPEG, PNG or WebP; maximum 10 MB |
+| `image` | file | yes | JPEG, PNG, WebP, GIF, BMP or TIFF; maximum 1 GiB (streamed to disk, resized to a 1600 px JPEG before the AI call) |
 | `api_key` | string | no | One-off key; falls back to the stored key, then `GEMINI_API_KEY` |
 
 ```bash
@@ -358,10 +358,14 @@ weights), so they can never disagree with the list.
 
 | Status | `code` | Cause |
 |---|---|---|
-| `400` | — (string `detail`) | Unsupported type, empty file, or file larger than 10 MB |
-| `400` | `invalid_file` | The bytes do not match the declared type (magic-byte check) |
-| `422` | — (FastAPI list) | `image` field missing |
+| `400` | `invalid_file` | Unsupported type, or the bytes do not match the declared type |
+| `400` | `empty_file` | The uploaded file is empty |
+| `400` | `file_too_large` | The image is larger than 1 GiB |
+| `400` | `invalid_image` | The bytes are not a decodable image, or the format is unsupported |
+| `400` | `image_too_large` | The image dimensions exceed the pixel ceiling |
+| `422` | `invalid_request` | The multipart request was malformed or the `image` part was missing |
 | `422` | `food_not_identified` | The model honestly could not identify the food; nothing saved |
+| `507` | `out_of_memory` / `insufficient_storage` | The device could not process this file, or has too little free space |
 | `401` | `invalid_api_key` | The provider rejected the key |
 | `404` | `model_unavailable` | `GEMINI_MODEL` is not available to this key; no substitution |
 | `429` | `quota_exceeded` / `rate_limited` | Provider quota, or this server's per-IP limit |
@@ -386,7 +390,8 @@ weights), so they can never disagree with the list.
 }
 ```
 
-Validation order is deliberate: type/size → AI availability → magic bytes →
+Validation order is deliberate: AI availability → upload type/size (streamed to
+disk, stopped early if over the limit) → magic bytes → image decode/resize →
 provider call. Nothing is written to the database unless a complete, valid
 result is produced.
 
@@ -401,7 +406,7 @@ result.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `report_file` | file | yes | JPEG, PNG, WebP or PDF; maximum 10 MB |
+| `report_file` | file | yes | JPEG, PNG, WebP, GIF, BMP or TIFF (max 1 GiB) or PDF (max 1 GiB) |
 | `report_date` | string | yes | Stored as supplied, e.g. `2026-11-30` |
 | `api_key` | string | no | One-off key; falls back to the stored key, then `GEMINI_API_KEY` |
 
@@ -467,9 +472,15 @@ curl -X POST http://localhost:8000/api/analyze-lab \
 
 | Status | `code` | Cause |
 |---|---|---|
-| `400` | — (string `detail`) | Unsupported type, empty file, or file larger than 10 MB |
-| `400` | `invalid_file` | The bytes do not match the declared type (magic-byte check) |
-| `422` | — (FastAPI list) | `report_file` or `report_date` missing |
+| `400` | `invalid_file` | Unsupported type, or the bytes do not match the declared type |
+| `400` | `empty_file` | The uploaded file is empty |
+| `400` | `file_too_large` | The file exceeds the 1 GiB acceptance limit |
+| `400` | `invalid_image` | The bytes are not a decodable image, or the format is unsupported |
+| `400` | `image_too_large` | The image dimensions exceed the pixel ceiling |
+| `400` | `pdf_encrypted` | The PDF is password-protected |
+| `422` | `pdf_no_text` | The PDF has no text layer (scanned); OCR is not available |
+| `507` | `insufficient_storage` | The server has too little free space for temporary files |
+| `422` | `invalid_request` | The multipart request was malformed or a required field was missing |
 | `422` | `no_readable_results` | The model found nothing readable; nothing saved |
 | `401` | `invalid_api_key` | The provider rejected the key |
 | `404` | `model_unavailable` | `GEMINI_MODEL` is not available to this key; no substitution |
@@ -482,6 +493,46 @@ curl -X POST http://localhost:8000/api/analyze-lab \
 
 The most recent report also supplies `required_specialty` and `pathology_code`
 to `/api/nearby-medical`, and is used as context for the next food analysis.
+
+Validation order is the same as the food endpoint: AI availability →
+type/size (streamed to disk) → magic bytes → image resize or PDF text
+extraction → provider call. A PDF is never sent as a document; only its
+extracted text reaches the provider.
+
+---
+
+## Upload processing and limits
+
+Both AI endpoints share the same upload pipeline:
+
+1. The multipart part is read in 1 MiB chunks and written straight to a
+   per-request temporary directory. The whole file is never buffered in RAM.
+2. The declared type must be allowed, and the first bytes must match a real
+   JPEG, PNG, WebP, GIF, BMP, TIFF or PDF signature. A mislabelled file is
+   rejected with `invalid_file`.
+3. The 1 GiB acceptance limit is enforced while streaming; reading stops as
+   soon as it is crossed. Free disk space is checked before writing
+   (`507 insufficient_storage`).
+4. Images are decoded with Pillow, EXIF orientation is applied, the longest
+   edge is resized to 1600 px and the result is re-encoded as JPEG at quality
+   0.85 (at most 8 MB). Images above the pixel ceiling are rejected with
+   `image_too_large` before decoding.
+5. PDFs are read page by page with pypdf. Page count, elapsed time, extracted
+   characters and AI-context characters each have independent limits; text is
+   truncated with an explicit marker when a limit is reached.
+6. The temporary directory is removed after success, failure, timeout or
+   cancellation. A client that aborts the request stops the upload; a provider
+   call that was already dispatched may finish in the background.
+
+Configurable through environment variables (see `.env.example`):
+`NUTRISAFE_UPLOAD_TMP_DIR`, `NUTRISAFE_UPLOAD_MIN_FREE_BYTES`,
+`NUTRISAFE_IMAGE_MAX_EDGE`, `NUTRISAFE_IMAGE_JPEG_QUALITY`,
+`NUTRISAFE_IMAGE_MAX_PIXELS`, `NUTRISAFE_IMAGE_MAX_AI_BYTES`,
+`NUTRISAFE_PDF_MAX_PAGES`, `NUTRISAFE_PDF_MAX_SECONDS`,
+`NUTRISAFE_PDF_MAX_TEXT_CHARS` and `NUTRISAFE_PDF_MAX_AI_CHARS`.
+
+**Unsupported:** HEIC/HEIF (no `pillow-heif`), scanned PDFs without a text
+layer (no OCR), and PDFs that cannot be decrypted with an empty password.
 
 ---
 
@@ -559,8 +610,11 @@ Notes:
 
 ## `POST /api/emergency-dispatch`
 
-Record a **simulated** emergency alert locally. No message is sent and no
-ambulance is dispatched.
+Record a **genuine emergency alert** locally and notify contacts via webhook if one
+is configured. The client must supply a real device location **and** a facility
+selected from the live OpenStreetMap lookup. No third-party emergency service is
+contacted directly by NutriSafe; only the configured `sms_webhook` (if any) is
+POSTed.
 
 **Request** — `application/json`
 
@@ -571,7 +625,7 @@ ambulance is dispatched.
 | `hosp_lat` | number | yes | Selected facility latitude |
 | `hosp_lng` | number | yes | Selected facility longitude |
 | `hosp_name` | string | yes | Selected facility name (truncated to 160 chars) |
-| `reason` | string | no | Defaults to `EMERGENCY SOS TRIGGERED` (truncated to 160 chars) |
+| `reason` | string | no | Defaults to `EMERGENCY ALERT` (truncated to 160 chars) |
 
 ```bash
 curl -X POST http://localhost:8000/api/emergency-dispatch \
@@ -591,19 +645,47 @@ curl -X POST http://localhost:8000/api/emergency-dispatch \
 ```json
 {
   "ok": true,
-  "simulated": true,
-  "message_sent": false,
-  "message_text": "🚨 NUTRISAFE EMERGENCY ALERT — SIMULATION (Chest pain)\nUser-reported location: https://www.google.com/maps?q=29.8543,77.888\nSelected facility (District Hospital): https://www.google.com/maps?q=29.86,77.89\n⚠️ Local simulation only. No message was sent and no ambulance was dispatched.",
+  "simulated": false,
+  "webhook_accepted": true,
+  "delivery_confirmed": false,
+  "message_text": "🚨 NUTRISAFE EMERGENCY ALERT (Chest pain)\nUser-reported location: https://www.google.com/maps?q=29.8543,77.888\nSelected facility (District Hospital): https://www.google.com/maps?q=29.86,77.89\nPlease respond immediately.",
   "dispatched": [
     {
       "slot": 1,
       "name": "Contact name",
       "phone": "+10000000000",
-      "status": "Simulated dispatch (12:00:00)"
+      "status": "Webhook accepted (14:22:10)"
     }
   ],
   "contacts_configured": 1,
-  "notice": "Simulation only — 1 contact status(es) were updated locally. Nothing was sent over WhatsApp/SMS and no ambulance was dispatched."
+  "status": "webhook_accepted",
+  "notice": "Alert recorded — webhook accepted the notification for 1 contact(s). This means the webhook endpoint acknowledged the POST. It does NOT confirm the message reached the recipient's phone."
+}
+```
+
+**Response when webhook is configured but fails**
+
+```json
+{
+  "ok": true,
+  "simulated": false,
+  "webhook_accepted": false,
+  "delivery_confirmed": false,
+  "status": "webhook_failed",
+  "notice": "Alert recorded — webhook notification failed for 1 contact(s): ..."
+}
+```
+
+**Response when no webhook is configured**
+
+```json
+{
+  "ok": true,
+  "simulated": false,
+  "webhook_accepted": false,
+  "delivery_confirmed": false,
+  "status": "alert_created",
+  "notice": "Alert created — 1 contact status(es) updated locally. No SMS webhook is configured, so no external notification was attempted. Configure a webhook in Settings to enable notifications."
 }
 ```
 
@@ -615,7 +697,8 @@ curl -X POST http://localhost:8000/api/emergency-dispatch \
 | `400` | `facility_required` | `hosp_lat`/`hosp_lng`/`hosp_name` missing or invalid |
 
 Side effects: every contact's `last_status` is updated, and the single
-`ambulance_telemetry` row is upserted with the facility position.
+`ambulance_telemetry` row is upserted with the facility position and the
+delivery status (`webhook_accepted`, `webhook_failed`, or `alert_created`).
 
 ---
 

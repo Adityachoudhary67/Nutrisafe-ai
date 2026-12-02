@@ -320,12 +320,7 @@ class TestSeedCleanup(TempDatabaseTestCase):
         self.assertIsNone(state["ambulance"])
 
     def _insert_legacy_seed_rows(self):
-        """Insert a synthetic legacy seed set and return its fingerprints.
-
-        The real placeholder details are deliberately absent from the source;
-        only their hashes are stored, so the test patches the expected hashes
-        with the ones for this synthetic set.
-        """
+        """Insert a synthetic legacy seed set and return its fingerprints."""
         rows = [
             (slot, f"Seed Contact {slot}", "Friend", f"+1000000000{slot}")
             for slot in range(1, 6)
@@ -365,7 +360,7 @@ class TestSeedCleanup(TempDatabaseTestCase):
         self.assertEqual(len(app_module.api_get_state()["contacts"]), 5)
 
 
-class TestEmergencySimulation(TempDatabaseTestCase):
+class TestEmergencyGenuine(TempDatabaseTestCase):
     def _configure_contacts(self):
         app_module.api_save_settings({"contacts": [
             {"slot": 1, "name": "Test One", "relation": "Friend", "phone": "+10000000001"},
@@ -383,7 +378,7 @@ class TestEmergencySimulation(TempDatabaseTestCase):
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertEqual(ctx.exception.detail["code"], "facility_required")
 
-    def test_dispatch_is_labelled_as_simulation(self):
+    def test_dispatch_creates_genuine_alert(self):
         self._configure_contacts()
         result = app_module.api_emergency_dispatch({
             "reason": "unit test",
@@ -391,15 +386,14 @@ class TestEmergencySimulation(TempDatabaseTestCase):
             "hosp_lat": 29.86, "hosp_lng": 77.89,
             "hosp_name": "Test District Hospital",
         })
-        self.assertTrue(result["simulated"])
-        self.assertFalse(result["message_sent"])
+        self.assertFalse(result["simulated"])
+        self.assertFalse(result["webhook_accepted"])  # No webhook configured in tests
         self.assertEqual(len(result["dispatched"]), 2)
         self.assertEqual(result["contacts_configured"], 2)
-        self.assertIn("no ambulance was dispatched", result["message_text"])
+        self.assertIn("Alert created", result["notice"])
         self.assertIn("Test District Hospital", result["message_text"])
-
         telemetry = app_module.api_get_telemetry()
-        self.assertIn("Simulated dispatch", telemetry["status"])
+        self.assertIn("Emergency alert", telemetry["status"])
 
     def test_dispatch_without_contacts_still_reports_nobody_notified(self):
         result = app_module.api_emergency_dispatch({
@@ -408,6 +402,7 @@ class TestEmergencySimulation(TempDatabaseTestCase):
             "hosp_name": "Test District Hospital",
         })
         self.assertEqual(result["dispatched"], [])
+        self.assertIn("Alert created", result["notice"])
         self.assertIn("no emergency contacts are configured", result["notice"])
 
     def test_cancel_resets_statuses(self):

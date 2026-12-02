@@ -8,8 +8,8 @@ report interpretation, medical resource discovery and emergency response.**
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 NutriSafe AI is a local-first health-insight application built with **FastAPI**,
-**SQLite** and a pluggable AI layer (Google **Gemini 3.8 Flash** by default,
-DeepSeek optional). It analyses meal
+**SQLite** and a pluggable AI layer (Google **Gemini 3.8 Flash** by default;
+DeepSeek and any OpenAI-compatible **FreeLLMAPI** gateway are optional). It analyses meal
 photos, extracts biomarkers from laboratory reports, finds real nearby medical
 facilities through OpenStreetMap, and demonstrates a clearly labelled emergency
 alert workflow.
@@ -34,8 +34,9 @@ NutriSafe AI takes the opposite approach: it is honest about what it knows.
   nothing.
 - **No facility data, no facility list.** The map shows an explicit unavailable
   state rather than invented hospitals.
-- **No dispatch service, no dispatch claim.** The SOS flow records a local
-  simulation and says so on every surface.
+- **No dispatch service, no dispatch claim.** The SOS flow creates a genuine
+  local alert with the real device location and selected facility, and says so
+  on every surface.
 
 The result is a small, readable reference application for building
 clinical-intelligence interfaces that do not mislead their users.
@@ -57,13 +58,15 @@ clinical-intelligence interfaces that do not mislead their users.
 
 ## Features
 
+## Features
+
 | Area | What it does |
 |---|---|
 | **Food intelligence** | Upload a meal photo; the AI identifies the dish, estimates the portion and returns calories, protein, carbohydrates, fat, fibre, visible ingredients, a plain-language summary, practical suggestions and a confidence score. Results are stored locally. |
 | **Lab interpretation** | Upload a report image or PDF; the AI extracts every test name, value, unit and reference range, flags values outside the printed range, recommends a specialty and suggests foods linked to the findings. Reported values are reproduced exactly, PII is scrubbed, and nothing is diagnosed. |
 | **Provider layer** | `ai_providers.py` owns model IDs, credentials, timeouts, retries and error classification. A missing model, bad key, quota or outage becomes a structured error with a retry hint — never a substitute model or an invented answer. |
 | **Medical network** | Finds real hospitals, clinics and pharmacies within 3 km using OpenStreetMap (Overpass, with a Nominatim fallback), sorted by distance and linked to OSM/Google Maps. |
-| **Emergency SOS** | Requires a real device location and a facility selected from the live lookup, then records a local simulation and updates contact statuses. Nothing is sent. |
+| **Emergency SOS** | Requires a real device location and a facility selected from the live lookup, then records a genuine local alert and updates contact statuses. If an `sms_webhook` is configured in Settings, the alert message is delivered to that webhook; otherwise the alert is local-only with an honest "no webhook configured" status. |
 | **Responder view** | Read-only page that displays the single telemetry row. It shows “No telemetry” until a position is posted and never invents movement. |
 | **Contacts and settings** | Five editable contact slots, provider key management with a live connection check, webhook field and WhatsApp auto-open preference, all stored in SQLite. |
 | **Real-data dashboards** | `/` and `/dashboard` are bound to the API with loading, empty, success, error and retry states, plus duplicate-submission guards. `/classic` preserves the original UI for rollback. |
@@ -90,7 +93,7 @@ FastAPI (nutrisafeee.py)
   └─ /static/*, templates
         │
         ├──▶ SQLite (config, meals, lab_reports, contacts, ambulance_telemetry)
-        ├──▶ ai_providers.py ──▶ Gemini or DeepSeek   (key required, on upload)
+        ├──▶ ai_providers.py ──▶ Gemini, DeepSeek or FreeLLMAPI   (key required, on upload)
         │      gemini-3.8-flash by default, GEMINI_MODEL overrides
         └──▶ OpenStreetMap             (Overpass + Nominatim fallback)
 ```
@@ -109,7 +112,7 @@ project. Full component and request-flow details are in
 | Backend | Python 3.10+, FastAPI, Starlette, Uvicorn |
 | Validation | Pydantic v2, FastAPI form/body validation |
 | Storage | SQLite via the standard-library `sqlite3` module |
-| AI (key required) | `ai_providers.py` → `google-genai` (Gemini, JSON output) or DeepSeek Chat |
+| AI (key required) | `ai_providers.py` → `google-genai` (Gemini, JSON output), DeepSeek Chat, or an OpenAI-compatible FreeLLMAPI gateway |
 | Geospatial | OpenStreetMap Overpass API, Nominatim fallback, haversine distance |
 | Frontend | Server-rendered HTML, vanilla JavaScript, modern CSS |
 | Visualisation | Chart.js (CDN, on demand), Leaflet (CDN, on demand) |
@@ -126,6 +129,8 @@ No Node.js, bundler, frontend framework or database server is required.
 .
 ├── nutrisafeee.py            FastAPI app, SQLite schema, API and page routes
 ├── ai_providers.py           Provider layer: models, keys, timeouts, retries, errors
+├── uploads.py                Chunked upload-to-disk, magic bytes, limits, cleanup
+├── media.py                  Pillow image resizing and pypdf text extraction
 ├── requirements.txt          Runtime dependencies
 ├── .env.example              Environment template (placeholders only)
 ├── .gitignore                Secrets, databases, backups and caches
@@ -147,8 +152,11 @@ No Node.js, bundler, frontend framework or database server is required.
 │   ├── fonts/                Self-hosted WOFF2 files
 │   └── img/                  Icon sprite and local image
 ├── tests/
-│   ├── test_api.py           API, geometry, SOS and settings tests
-│   └── test_ai.py            Provider, schema, migration and security tests
+│   ├── test_api.py           API, upload streaming, geometry, SOS and settings tests
+│   ├── test_ai.py            Provider, schema, pipeline, migration and security tests
+│   ├── test_media.py         Image resizing and PDF extraction tests
+│   ├── test_image_utils.py   Client-side resize helper tests
+│   └── fixtures.py           Real image and PDF builders shared by tests
 ├── REAL_DATA_AUDIT.md        What was fabricated and what replaced it
 └── PERFORMANCE.md            Measured delivery numbers
 ```
@@ -214,17 +222,23 @@ cp .env.example .env
 | `GEMINI_MAX_ATTEMPTS` | `3` | Attempts per analysis, including the first |
 | `NUTRISAFE_AI_BUDGET_SECONDS` | `70` | Hard ceiling for one analysis including retries |
 | `NUTRISAFE_AI_PROBE_TTL_SECONDS` | `120` | Cache for the key/model probe |
-| `NUTRISAFE_AI_PROVIDER` | `gemini` | `gemini` or `deepseek` |
+| `NUTRISAFE_AI_PROVIDER` | `gemini` | `gemini`, `deepseek` or `freellmapi` (Settings can override) |
 | `DEEPSEEK_API_KEY` | empty | DeepSeek key, only when the provider is `deepseek` |
 | `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model ID |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | DeepSeek endpoint |
 | `DEEPSEEK_VISION` | `0` | `1` allows sending images to a text-only API |
+| `FREELLM_API_KEY` | empty | FreeLLMAPI Bearer token, or save it in Settings |
+| `FREELLM_BASE_URL` | `http://127.0.0.1:3001/v1` | OpenAI-compatible FreeLLMAPI endpoint |
+| `FREELLM_MODEL` | `auto` | FreeLLMAPI model ID (or `auto`) |
+| `FREELLM_TIMEOUT_SECONDS` | `45` | Per-attempt timeout for FreeLLMAPI |
+| `FREELLM_MAX_ATTEMPTS` | `3` | Attempts per FreeLLMAPI analysis |
 | `NUTRISAFE_DB` | `nutrisafe_master.db` | SQLite database path |
 | `NUTRISAFE_HOST` | `0.0.0.0` | Bind address for `python nutrisafeee.py` |
 | `NUTRISAFE_PORT` | `8000` | Port for `python nutrisafeee.py` |
 | `NUTRISAFE_LOG_LEVEL` | `INFO` | Logging level; keys and uploads are never logged |
 | `NUTRISAFE_CORS_ORIGINS` | empty | Comma-separated allowed origins; empty means same-origin only |
 | `NUTRISAFE_AI_RATE_LIMIT_PER_MINUTE` | `20` | AI analysis requests per client IP per minute; `0` disables |
+| `NUTRISAFE_AI_CONCURRENCY` | `1` | Maximum simultaneous AI generations (1–4); keeps large images from overlapping |
 
 For a server reachable only from the same device, set
 `NUTRISAFE_HOST=127.0.0.1`.
@@ -239,26 +253,32 @@ All model IDs, credentials, timeouts, retries and provider errors live in
 [`ai_providers.py`](ai_providers.py); routes never call a provider directly.
 
 Live AI requires a valid API key. `requirements.txt` installs the
-`google-genai` package. Configure the key in either place:
+`google-genai` package for Gemini; DeepSeek and FreeLLMAPI use plain HTTPS.
+Choose the provider and configure its credentials in either place:
 
-1. **Dashboard Settings** — stored in the local SQLite `config` table.
-2. **Environment** — `GEMINI_API_KEY` in `.env` or the shell.
+1. **Dashboard Settings** — the provider choice, Gemini key, FreeLLMAPI key,
+   base URL and model are stored in the local SQLite `config` table. A stored
+   provider choice overrides `NUTRISAFE_AI_PROVIDER`.
+2. **Environment** — `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` or `FREELLM_API_KEY`
+   (plus the matching `*_MODEL` / `*_BASE_URL` variables) in `.env` or the shell.
 
-The key resolution order is: request form field → stored key → environment.
-A blank Settings field never erases a stored key. Values containing spaces or
-unexpected characters are rejected instead of being sent to Google.
+For Gemini the key resolution order is: request form field → stored key →
+environment. A blank Settings field never erases a stored key. Values containing
+spaces or unexpected characters are rejected instead of being sent to Google.
 
-In the Settings panel, **Save key** stores the pasted key, **Test key** asks
-Google whether it works, **Check connection** runs `GET /api/ai-status?probe=true`
-to confirm the key *and* the configured model are usable right now, and
-**Reset key** clears the database copy after confirmation. Reset does not remove
-a server-side `GEMINI_API_KEY` environment variable.
+In the Settings panel the **AI provider** selector switches between Gemini,
+FreeLLMAPI and DeepSeek. **Save key** stores the pasted credential (and the
+FreeLLMAPI base URL/model), **Test key** asks the selected provider whether it
+works, **Check connection** runs `GET /api/ai-status?probe=true` to confirm the
+key *and* the configured model are usable right now, and **Reset key** clears the
+database copy after confirmation. Reset does not remove a server-side
+`GEMINI_API_KEY`, `DEEPSEEK_API_KEY` or `FREELLM_API_KEY` environment variable.
 
 Paste damage is cleaned up automatically: surrounding quotes, a copied
 `GEMINI_API_KEY=` prefix and line breaks from a wrapped terminal paste are
 removed. Ordinary spaces are not removed — a key with spaces is rejected with a
 message saying so, because a real key is one continuous string. Saving is
-followed by a live Google check, so the dashboard tells you whether the key was
+followed by a live provider check, so the dashboard tells you whether the key was
 accepted instead of claiming AI is active when it is not.
 
 | Condition | Behaviour |
@@ -288,6 +308,24 @@ analysis to DeepSeek. DeepSeek Chat is text-only: with `DEEPSEEK_VISION=0`
 (the default) image and PDF uploads are refused with `provider_no_vision`
 rather than sent to a model that cannot read them. There is no bundled key —
 the placeholder in `.env.example` is intentionally empty.
+
+#### FreeLLMAPI
+
+FreeLLMAPI is an OpenAI-compatible gateway. Select **FreeLLMAPI** in Settings
+(or set `NUTRISAFE_AI_PROVIDER=freellmapi`) and provide:
+
+| Setting | Default | Notes |
+|---|---|---|
+| Base URL | `http://127.0.0.1:3001/v1` | Must expose `GET /models` and `POST /chat/completions` |
+| Bearer key | empty | Saved in Settings, or `FREELLM_API_KEY` |
+| Model | `auto` | Sent as the `model` field; `auto` lets the gateway choose |
+
+The connection test calls `GET /models` with the Bearer token (no tokens spent)
+and reports `invalid_api_key`, `model_unavailable`, `ai_network` or `ai_timeout`
+with a clear message. Chat requests send OpenAI-style `image_url` data URLs, so
+vision-capable models work out of the box; PDF lab reports use the OpenAI `file`
+part. Keys are stored server-side only and are never returned by `/api/state`,
+`/api/ai-status`, the logs or an error message.
 
 ### OpenStreetMap
 
@@ -368,7 +406,7 @@ Summary:
 | `POST` | `/api/scan-food` | Analyse and save a meal photo |
 | `POST` | `/api/analyze-lab` | Analyse and save a lab report |
 | `GET` | `/api/nearby-medical` | Real facilities near a coordinate |
-| `POST` | `/api/emergency-dispatch` | Record a simulated SOS |
+| `POST` | `/api/emergency-dispatch` | Record an emergency alert with real GPS and facility; notifies contacts via configured webhook if present |
 | `POST` | `/api/cancel-emergency` | Reset statuses to standby |
 | `GET` | `/api/ambulance-telemetry` | Read the telemetry row |
 | `POST` | `/api/ambulance-telemetry` | Upsert the telemetry row |
@@ -377,28 +415,134 @@ Summary:
 | `POST` | `/api/reset-api-key` | Clear the Gemini key stored in the local database |
 | `GET` | `/health` | Liveness probe for hosting platforms |
 
-Upload limits: 10 MB. Food images: JPEG, PNG, WebP. Lab reports additionally
-accept PDF. The two AI endpoints are rate-limited per client IP; see
+Upload limits: **1 GiB for images and 1 GiB for PDFs**. Food images: JPEG, PNG,
+WebP, GIF, BMP, TIFF. Lab reports additionally accept PDF. A 1 GiB upload is an
+*acceptance* limit, not an AI request size: files are streamed to temporary disk
+storage in bounded chunks, the read stops as soon as the limit is crossed, and
+the original is never held in RAM or sent to a provider.
+
+- **Images** are decoded with Pillow, EXIF orientation is applied, the longest
+  edge is resized to 1600 px and the result is re-encoded as JPEG (quality 0.85,
+  at most 8 MB) before the provider call.
+- **PDFs** are read page by page with pypdf and reduced to extracted text before
+  the provider call. Page, time, extracted-text and AI-context limits are
+  enforced, so a 1 GiB PDF never reaches the provider as a document.
+- **Scanned PDFs with no text layer** are rejected with `pdf_no_text`; OCR is not
+  available.
+- The browser downscales photos up to 25 MB before upload. Larger files skip
+  client decoding and are processed on the server.
+- Uploads report progress and can be cancelled; temporary files are removed
+  after success, failure, timeout or cancellation.
+
+### Memory requirements for large uploads
+
+Although the 1 GiB acceptance limit does not allocate 1 GiB of RAM, practical
+device and server memory constraints apply:
+
+| Scenario | Recommended free RAM | Notes |
+|---|---|---|
+| **Server-side image processing** | ≥ 128 MiB | Pillow decodes the full image before resizing. A 100 MP image can need ~400 MiB temporarily. |
+| **Server-side PDF text extraction** | ≥ 64 MiB | pypdf processes pages incrementally; large scanned PDFs with many pages may need more. |
+| **Client-side (browser) decoding** | ≥ 64 MiB | The browser downscales images ≤ 25 MB; larger files bypass client decoding. |
+| **Concurrent analyses** | Add ~100 MiB per slot | `NUTRISAFE_AI_CONCURRENCY` (default 1) serialises processing. Increase only if you have spare RAM. |
+
+The upload pipeline enforces a free-space floor (`NUTRISAFE_UPLOAD_MIN_FREE_BYTES`,
+default 64 MiB) and refuses uploads with `507 insufficient_storage` when the
+device or server is low on disk. Temporary files are written to `NUTRISAFE_UPLOAD_TMP_DIR`
+(or the system temp directory) and cleaned up on every code path.
+
+The two AI endpoints are rate-limited per client IP; see
 [`docs/API.md`](docs/API.md#rate-limiting).
 
 ---
 
 ## Emergency workflow
 
-The SOS button is a **simulation**, and the interface says so at every step.
+The emergency alert creates a **genuine local record** using the device's real
+GPS location and a facility selected from the live OpenStreetMap lookup. The
+interface is honest about what happens at every step.
 
-1. The user must obtain a real device location from the Medical Network lookup.
+1. The user must obtain a real device location from the Medical Network lookup
+   (the browser's Geolocation API; requires HTTPS or `localhost`).
 2. The user must select one of the real facilities returned by OpenStreetMap.
-3. The app asks for confirmation and states that nothing will be sent.
-4. `POST /api/emergency-dispatch` updates `contacts.last_status` and the single
-   `ambulance_telemetry` row locally.
-5. The response contains `simulated: true`, `message_sent: false`, the generated
-   message text and the number of contacts updated.
-6. `/responder` reads the same row and labels the position as simulated. With no
-   row it shows “No telemetry”.
+3. The app asks for confirmation and explains the notification outcome:
+   - If an `sms_webhook` URL is configured in Settings, the alert message is
+     **POSTed** to that webhook. The response distinguishes:
+     - `webhook_accepted: true` + `delivery_confirmed: false` — webhook responded
+       `2xx` (notification recorded at webhook endpoint).
+     - `webhook_accepted: false` + `delivery_confirmed: false` — webhook configured
+       but failed (non-2xx or network error).
+   - If no webhook is configured, the alert is **local-only** with
+     `webhook_accepted: false`, `delivery_confirmed: false`, and an honest notice.
+4. `POST /api/emergency-dispatch` updates `contacts.last_status` for every
+   configured contact and upserts the single `ambulance_telemetry` row with the
+   user's location and facility.
+5. The response contains `simulated: false`, the message text, and the
+   `dispatched` array with per-contact statuses.
+6. `/responder` reads the telemetry row and labels it with the delivery status.
+   With no row it shows "No telemetry".
 
-No WhatsApp message, SMS, phone call or dispatch request is made. There is no
-integration with emergency services.
+**No WhatsApp message, SMS, phone call or dispatch request is made by the app
+itself.** There is no integration with emergency services. A configured webhook
+can forward the message to a third-party service (e.g., a custom SMS gateway or
+automation endpoint), but delivery to emergency services is not guaranteed.
+
+### Emergency webhook setup, limitations and status meanings
+
+To receive external notifications from the emergency alert, configure an
+`sms_webhook` URL in Settings (or set it via `POST /api/save-settings`). The
+webhook must accept `POST` requests with `application/x-www-form-urlencoded`
+body containing:
+
+| Field | Description |
+|---|---|
+| `message` | The full alert text with user location and facility map links. |
+| `source` | Always `"NutriSafe AI"`. |
+
+The server sends the request with a 10-second timeout and a descriptive
+`User-Agent`.
+
+**Response status meanings:**
+
+| Field | Meaning |
+|---|---|
+| `webhook_accepted` | Whether the webhook endpoint acknowledged the POST (HTTP 2xx). Always `false` when no webhook is configured. |
+| `delivery_confirmed` | `true` **only** when the actual SMS provider supplies a genuine delivery receipt or verified delivery callback. Always `false` with this integration — a 2xx from your own webhook endpoint does not mean the SMS was delivered. |
+
+**Limitations:**
+- The webhook is a **fire-and-forget** POST. The app does not retry on failure
+  (the user sees the failure in the notice and can retry manually).
+- `webhook_accepted` means the webhook endpoint received and acknowledged the
+  request — it does **not** mean the message was delivered to the recipient,
+  delivered via SMS carrier, or forwarded to an emergency service.
+- `delivery_confirmed` remains `false` unless a real delivery receipt mechanism
+  is integrated. Do not treat a webhook `2xx` response as proof of SMS delivery.
+- HTTPS is required for the webhook URL if the dashboard is served over HTTPS
+  (mixed-content blocking).
+- There is no authentication on the webhook call; secure your endpoint
+  independently (e.g., secret token in the URL, IP allowlist).
+
+---
+
+## Camera permissions and Android/Termux compatibility
+
+The camera capture feature uses the browser's `navigator.mediaDevices.getUserMedia`
+API with `facingMode: "environment"` (rear camera) by default, falling back to
+`"user"` (front camera) if the environment camera is unavailable. On Android:
+
+- **Chrome/Edge/Firefox**: Fully supported on HTTPS or `localhost`. Grant the
+  "Camera" permission when prompted.
+- **Termux WebView / standalone browsers**: Camera access requires the app to
+  have the `CAMERA` Android permission. For Termux, run `termux-setup-storage`
+  and ensure the browser/container has camera permissions in Android Settings.
+- **File input fallback**: If `getUserMedia` is unavailable or denied, the
+  camera UI provides a standard `<input type="file" accept="image/*" capture>`
+  which opens the system camera or gallery.
+- **Image processing**: Captured images follow the same pipeline as uploads —
+  decoded with Pillow, EXIF orientation applied, longest edge resized to 1600 px,
+  re-encoded as JPEG (quality 0.85, ≤ 8 MB) before the AI call.
+
+No camera data is ever stored or transmitted beyond the single analysis request.
 
 ---
 
@@ -406,7 +550,7 @@ integration with emergency services.
 
 - Meals, reports, contacts, settings and telemetry stay in the local SQLite file.
 - Device coordinates are sent to OpenStreetMap for the facility lookup and are
-  included in the locally generated simulation message.
+  included in the locally generated alert message.
 - With a key configured, uploads are sent to the configured provider (Google by
   default, DeepSeek when selected) for analysis.
 - Lab text returned by the model is passed through `scrub_pii()` before it is
@@ -436,8 +580,8 @@ python -m unittest discover -s tests -v
 The suite uses a temporary database and stubs network calls, so real data is
 never touched and no provider quota is spent. It covers geometry, Overpass
 parsing, upload validation (type, size and magic bytes), AI-unavailable
-responses, settings persistence, contact upserts, seed cleanup, the SOS
-simulation and facility caching (`tests/test_api.py`), plus the provider layer
+responses, settings persistence, contact upserts, seed cleanup, the emergency alert
+and facility caching (`tests/test_api.py`), plus the provider layer
 (`tests/test_ai.py`):
 
 - response schemas for food and lab results, including the derived legacy
@@ -492,7 +636,7 @@ Measured before/after numbers and the method are in
 - There is no authentication, multi-user support or audit log.
 - Facility search depends on public OpenStreetMap services and their rate
   limits.
-- The SOS flow is a local simulation; it does not contact anyone.
+- The emergency alert creates a genuine local record; it does not contact anyone.
 - The project is not clinically validated and must not be used as a medical
   device.
 

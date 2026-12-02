@@ -169,7 +169,7 @@
        </article>
        <article class="card canva-card">
         <div class="card-header"><h3>Emergency readiness</h3><span class="pill amber" id="h-sos-readiness">Checking</span></div>
-        <p class="muted" id="h-sos-summary">Emergency alerts are simulations recorded in your local database. No real dispatch service is connected.</p>
+        <p class="muted" id="h-sos-summary">Emergency alerts create a genuine local record using your real GPS location. If an SMS webhook is configured, the alert is delivered via webhook; otherwise the alert stays local.</p>
         <button class="btn canva-button" data-page="sos">Open emergency page <svg class="lucide" aria-hidden="true"><use href="#lu-arrow-right"></use></svg></button>
        </article>
       </div>
@@ -190,15 +190,15 @@
 
       <div class="grid2" style="margin-top:16px">
        <div class="card canva-card">
-        <div class="card-header"><h3>Upload a meal photo</h3><span class="pill blue">JPEG, PNG or WebP · 10 MB</span></div>
+        <div class="card-header"><h3>Upload a meal photo</h3><span class="pill blue">JPEG, PNG, WebP · up to 1 GB</span></div>
         <div class="upload-zone">
          <div class="upload-symbol"><svg class="lucide" aria-hidden="true"><use href="#lu-image-up"></use></svg></div>
          <h3>Select a photo to analyse</h3>
          <p>The image is sent to Gemini only when you press Analyse. If no key is configured, nothing is uploaded and no result is invented.</p>
          <label class="btn primary canva-button" for="h-food-input"><svg class="lucide" aria-hidden="true"><use href="#lu-upload"></use></svg> Choose photo</label>
          <label class="btn canva-button" for="h-food-camera"><svg class="lucide" aria-hidden="true"><use href="#lu-camera"></use></svg> Use camera</label>
-         <input id="h-food-input" type="file" accept="image/jpeg,image/png,image/webp">
-         <input id="h-food-camera" type="file" accept="image/jpeg,image/png,image/webp" capture="environment">
+         <input id="h-food-input" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp,image/tiff">
+         <input id="h-food-camera" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/bmp,image/tiff" capture="environment">
          <div id="h-food-preview" class="preview">
           <img id="h-food-preview-image" class="canva-image" alt="Selected meal preview">
           <div>
@@ -208,6 +208,13 @@
          </div>
          <div style="margin-top:16px">
           <button id="h-food-analyse" class="btn primary canva-button" type="button" disabled>Analyse photo</button>
+         </div>
+         <div id="h-food-progress" class="upload-progress" hidden style="margin-top:12px">
+          <div class="progress"><div class="progress__bar" id="h-food-progress-bar"></div></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px">
+           <span id="h-food-progress-text" class="small muted">Uploading…</span>
+           <button id="h-food-cancel" class="btn canva-button" type="button">Cancel</button>
+          </div>
          </div>
         </div>
        </div>
@@ -236,13 +243,13 @@
 
       <div class="grid2" style="margin-top:16px">
        <div class="card canva-card">
-        <div class="card-header"><h3>Upload a report</h3><span class="pill blue">Image or PDF · 10 MB</span></div>
+        <div class="card-header"><h3>Upload a report</h3><span class="pill blue">Image or PDF · up to 1 GB</span></div>
         <div class="upload-zone">
          <div class="upload-symbol"><svg class="lucide" aria-hidden="true"><use href="#lu-file-up"></use></svg></div>
          <h3>Select a lab report</h3>
          <p>Gemini reads the file you choose. If it is not configured, the upload is refused rather than replaced with sample markers.</p>
          <label class="btn primary canva-button" for="h-lab-input"><svg class="lucide" aria-hidden="true"><use href="#lu-upload"></use></svg> Choose file</label>
-         <input id="h-lab-input" type="file" accept="application/pdf,image/jpeg,image/png,image/webp">
+         <input id="h-lab-input" type="file" accept="application/pdf,image/jpeg,image/png,image/webp,image/gif,image/bmp,image/tiff">
          <div id="h-lab-preview" class="preview">
           <svg class="lucide" style="color:var(--teal)" aria-hidden="true"><use href="#lu-file-check-2"></use></svg>
           <div>
@@ -255,6 +262,13 @@
          <label class="small muted" for="h-lab-date">Report date</label>
          <input id="h-lab-date" class="canva-input" type="date" style="max-width:180px">
          <button id="h-lab-analyse" class="btn primary canva-button" type="button" disabled>Analyse report</button>
+        </div>
+        <div id="h-lab-progress" class="upload-progress" hidden style="margin-top:12px">
+         <div class="progress"><div class="progress__bar" id="h-lab-progress-bar"></div></div>
+         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px">
+          <span id="h-lab-progress-text" class="small muted">Uploading…</span>
+          <button id="h-lab-cancel" class="btn canva-button" type="button">Cancel</button>
+         </div>
         </div>
        </div>
        <div class="card canva-card">
@@ -336,10 +350,10 @@
         <div class="stat-row"><span>Selected facility</span><strong id="h-sos-facility">None selected</strong></div>
         <div class="stat-row"><span>Contacts that would be updated</span><strong id="h-sos-contacts">—</strong></div>
         <div id="h-emergency-actions" class="emergency-actions">
-         <button id="h-sos-confirm" class="btn canva-button" type="button">Record simulated alert</button>
+         <button id="h-sos-confirm" class="btn canva-button" type="button">Record emergency alert</button>
          <button id="h-sos-cancel" class="btn canva-button" type="button">Reset statuses</button>
         </div>
-        <div class="notice" id="h-sos-notice">Press SOS to reveal the simulation controls.</div>
+        <div class="notice" id="h-sos-notice">Press SOS to reveal the emergency alert controls.</div>
         <div id="h-sos-result" style="margin-top:14px"></div>
        </div>
       </div>
@@ -380,8 +394,17 @@
        <div class="card canva-card">
         <div class="card-header"><h3>AI analysis</h3><span class="pill" id="h-ai-pill">Checking</span></div>
         <div id="h-ai-status" class="state">Checking…</div>
-        <label class="small muted" for="h-gemini-key" style="display:block;margin-top:14px">Gemini API key</label>
-        <input id="h-gemini-key" class="canva-input" type="password" autocomplete="off" placeholder="Paste your Gemini API key" style="margin-top:6px">
+        <label class="small muted" for="h-provider-select" style="display:block;margin-top:14px">AI provider</label>
+        <select id="h-provider-select" class="canva-input" style="margin-top:6px">
+          <option value="gemini">Gemini (Google AI Studio)</option>
+          <option value="freellmapi">FreeLLMAPI (OpenAI-compatible)</option>
+          <option value="deepseek">DeepSeek</option>
+        </select>
+        <div id="h-key-hint" style="margin-top:8px"></div>
+        <input id="h-gemini-key" class="canva-input" type="password" autocomplete="off" placeholder="Paste your Gemini API key" style="margin-top:14px">
+        <input id="h-freellm-key" class="canva-input" type="password" autocomplete="off" placeholder="FreeLLMAPI Bearer token" style="margin-top:14px;display:none;">
+        <input id="h-freellm-base" class="canva-input" type="url" autocomplete="off" placeholder="FreeLLMAPI base URL (default http://127.0.0.1:3001/v1)" style="margin-top:10px;display:none;">
+        <input id="h-freellm-model" class="canva-input" type="text" autocomplete="off" placeholder="FreeLLMAPI model (default auto)" style="margin-top:10px;display:none;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
          <button id="h-save-key" class="btn primary canva-button" type="button">Save key</button>
          <button id="h-test-key" class="btn canva-button" type="button">Test key</button>
@@ -430,6 +453,7 @@
   </nav>
 
   <script defer src="/static/js/api.js"></script>
+  <script defer src="/static/js/image-utils.js"></script>
   <script defer src="/static/js/home.js"></script>
  </body>
 </html>

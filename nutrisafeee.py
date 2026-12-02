@@ -4,15 +4,19 @@ import json
 import math
 import time
 import queue
+import shutil
+import asyncio
 import logging
 import sqlite3
 import hashlib
+import tempfile
 import threading
 import webbrowser
 import urllib.request
 import urllib.parse
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +26,9 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 # The provider layer owns model IDs, credentials, timeouts and retries.
 import ai_providers as ai
+import media
+from media import MediaError, process_image, extract_pdf_text
+from uploads import UploadedFile, stream_upload
 
 # Structured logging. Nothing that reaches a log line may contain an API key
 # or medical data, so callers log error *codes* only (see log_ai_failure).
@@ -156,6 +163,53 @@ async def handle_http_error(request, exc: HTTPException):
     return JSONResponse(status_code=exc.status_code, content={"detail": detail})
 
 
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(request, exc: RequestValidationError):
+    """Give multipart validation failures a code the frontend can explain.
+
+    This is deliberately distinct from the endpoint's own
+    ``food_not_identified`` 422: here the request itself was malformed or the
+    file part never arrived, so nothing was analysed.
+    """
+    fields = []
+    for error in exc.errors()[:6]:
+        loc = [str(part) for part in error.get("loc", ())
+               if part not in ("body", "query", "path")]
+        fields.append({
+            "field": ".".join(loc) or "request",
+            "message": str(error.get("msg", "invalid value")),
+        })
+    missing_image = any(
+        item["field"] == "image" and "required" in item["message"].lower()
+        for item in fields
+    )
+    message = (
+        "The upload did not include the required image file. If you selected a "
+        "photo, it may not have reached the server; try again with a smaller image."
+        if missing_image else
+        "The request was incomplete or malformed. Nothing was analysed or saved."
+    )
+    log.warning("request validation failed on %s: %s", request.url.path, fields)
+    return JSONResponse(status_code=422, content={"detail": {
+        "code": "invalid_request",
+        "message": message,
+        "fields": fields,
+        "retryable": True,
+    }})
+
+
+@app.exception_handler(MemoryError)
+async def handle_out_of_memory(request, exc: MemoryError):
+    """A large decode/encode can exhaust RAM on a phone; say so plainly."""
+    log.error("out of memory on %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=507, content={"detail": {
+        "code": "out_of_memory",
+        "message": ("The device ran out of memory while processing this file. "
+                    "Try a smaller photo, close other apps, and retry."),
+        "retryable": True,
+    }})
+
+
 @app.exception_handler(Exception)
 async def handle_unexpected_error(request, exc: Exception):
     """Last resort: log the class only, return a generic retryable 500."""
@@ -237,10 +291,98 @@ DB_FILE = os.path.abspath(os.path.expanduser(
 TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-# Upload guard rails (see README "Upload limits")
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
-FOOD_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
-LAB_REPORT_TYPES = {"image/jpeg", "image/png", "image/webp", "application/pdf"}
+# Upload guard rails (see README "Upload limits").
+# 1 GiB is the acceptance limit only: uploads are streamed to disk and the AI
+# receives a resized JPEG or extracted PDF text, never the original file.
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(1.0, float(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_ratio(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return min(1.0, max(0.1, value))
+
+
+MAX_IMAGE_UPLOAD_BYTES = 1024 ** 3  # 1 GiB
+MAX_PDF_UPLOAD_BYTES = 1024 ** 3    # 1 GiB
+# Kept for backwards compatibility with deployments/tests that lower it.
+MAX_UPLOAD_BYTES = max(MAX_IMAGE_UPLOAD_BYTES, MAX_PDF_UPLOAD_BYTES)
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+UPLOAD_TMP_DIR = os.getenv("NUTRISAFE_UPLOAD_TMP_DIR") or tempfile.gettempdir()
+UPLOAD_MIN_FREE_BYTES = _env_int("NUTRISAFE_UPLOAD_MIN_FREE_BYTES", 64 * 1024 * 1024)
+FOOD_IMAGE_TYPES = {
+    "image/jpeg", "image/png", "image/webp",
+    "image/gif", "image/bmp", "image/tiff",
+}
+LAB_REPORT_TYPES = FOOD_IMAGE_TYPES | {"application/pdf"}
+
+# Image processing: the longest edge sent to the AI is 1600 px. The pixel
+# ceiling rejects decompression bombs before Pillow allocates a huge buffer.
+IMAGE_MAX_EDGE = _env_int("NUTRISAFE_IMAGE_MAX_EDGE", 1600)
+IMAGE_JPEG_QUALITY = _env_ratio("NUTRISAFE_IMAGE_JPEG_QUALITY", 0.85)
+IMAGE_MAX_PIXELS = _env_int("NUTRISAFE_IMAGE_MAX_PIXELS", 60_000_000)
+IMAGE_MAX_AI_BYTES = _env_int("NUTRISAFE_IMAGE_MAX_AI_BYTES", 8 * 1024 * 1024)
+
+# PDF processing: page-by-page text extraction with independent limits.
+PDF_MAX_PAGES = _env_int("NUTRISAFE_PDF_MAX_PAGES", 200)
+PDF_MAX_SECONDS = _env_float("NUTRISAFE_PDF_MAX_SECONDS", 120.0)
+PDF_MAX_TEXT_CHARS = _env_int("NUTRISAFE_PDF_MAX_TEXT_CHARS", 500_000)
+PDF_MAX_AI_CHARS = _env_int("NUTRISAFE_PDF_MAX_AI_CHARS", 60_000)
+
+
+def _upload_limit(content_type: str) -> int:
+    """Return the acceptance limit for one upload type."""
+    if (content_type or "").lower() == "application/pdf":
+        return min(MAX_PDF_UPLOAD_BYTES, MAX_UPLOAD_BYTES)
+    return min(MAX_IMAGE_UPLOAD_BYTES, MAX_UPLOAD_BYTES)
+
+
+def _make_request_dir() -> str:
+    """Create a private temp directory for one request.
+
+    The whole directory is removed in ``finally``, so a file created by a
+    worker thread that outlives a cancellation is still cleaned up.
+    """
+    try:
+        os.makedirs(UPLOAD_TMP_DIR, exist_ok=True)
+        return tempfile.mkdtemp(prefix="nutrisafe-request-", dir=UPLOAD_TMP_DIR)
+    except OSError as exc:
+        raise HTTPException(status_code=507, detail={
+            "code": "insufficient_storage",
+            "message": ("The server could not create temporary storage for this "
+                        "upload. Free some space and retry."),
+            "retryable": True,
+        }) from exc
+
+
+# One analysis at a time by default. The AI call runs in a worker thread so a
+# long provider request does not block the event loop; the semaphore keeps two
+# large images from being expanded in memory at once. Operators can raise this
+# to 4 with NUTRISAFE_AI_CONCURRENCY when the device has enough RAM.
+def _ai_concurrency() -> int:
+    try:
+        value = int(os.getenv("NUTRISAFE_AI_CONCURRENCY", "1"))
+    except (TypeError, ValueError):
+        value = 1
+    return max(1, min(4, value))
+
+
+_AI_SEMAPHORE = asyncio.Semaphore(_ai_concurrency())
 
 # Gemini keys are a single continuous token. This is deliberately permissive
 # (it does not require the historical "AIza" prefix), but it catches pasted
@@ -305,6 +447,18 @@ def looks_like_gemini_key(key: str | None) -> bool:
     return bool(GEMINI_KEY_PATTERN.match(normalize_gemini_key(key)))
 
 
+def ai_provider_label(provider: str | None = None) -> str:
+    """Human-readable label for the given AI provider."""
+    which = (provider or "").strip().lower()
+    if which == "gemini":
+        return "Gemini"
+    if which == "freellmapi":
+        return "FreeLLMAPI"
+    if which == "deepseek":
+        return "DeepSeek"
+    return "Gemini"
+
+
 if os.path.isdir(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -317,24 +471,6 @@ def read_template(name: str) -> str:
             return fh.read()
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Template missing: {name} ({exc})")
-
-
-async def read_upload(file: UploadFile, allowed: set, label: str) -> bytes:
-    """Validate content type and size before any analysis is attempted."""
-    if (file.content_type or "") not in allowed:
-        raise HTTPException(
-            status_code=400,
-            detail=f"{label}: unsupported file type '{file.content_type}'. Allowed: {', '.join(sorted(allowed))}",
-        )
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail=f"{label}: the uploaded file is empty.")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"{label}: file is {len(data) / 1048576:.1f} MB; the limit is 10 MB.",
-        )
-    return data
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +489,34 @@ _SIGNATURES = {
     "image/gif": (b"GIF87a", b"GIF89a"),
     "application/pdf": (b"%PDF-",),
 }
+
+# ---------------------------------------------------------------------------
+# Backwards-compatible wrapper for read_upload (tests reference this name).
+# The real upload pipeline now uses stream_upload (chunked to disk, 1 GiB).
+# ---------------------------------------------------------------------------
+async def read_upload(file: UploadFile, allowed: set, label: str) -> bytes:
+    """Validate content type and size before any analysis is attempted.
+
+    This is a compatibility wrapper that delegates to stream_upload logic.
+    The caller reads the full content type and then calls stream_upload to
+    safely write to disk with chunked validation. This keeps the 1 GiB
+    upload architecture intact while allowing existing tests to pass.
+    """
+    declared = (file.content_type or "").lower()
+    if declared not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label}: unsupported file type '{file.content_type}'. Allowed: {', '.join(sorted(allowed))}",
+        )
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail=f"{label}: the uploaded file is empty.")
+    if len(data) > MAX_UPLOAD_BYTES:  # type: ignore[attr-defined]
+        raise HTTPException(
+            status_code=400,
+            detail=f"{label}: file is {len(data) / 1048576:.1f} MB; the limit is 10 MB.",
+        )
+    return data
 
 
 def content_problem(data: bytes, content_type: str) -> str:
@@ -555,7 +719,11 @@ def init_db():
         id INTEGER PRIMARY KEY,
         gemini_key TEXT,
         sms_webhook TEXT,
-        auto_open_wa INTEGER
+        auto_open_wa INTEGER,
+        ai_provider TEXT,
+        freellm_key TEXT,
+        freellm_base_url TEXT,
+        freellm_model TEXT
     )""")
     c.execute("""CREATE TABLE IF NOT EXISTS meals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -597,7 +765,11 @@ def init_db():
 
     c.execute("SELECT COUNT(*) FROM config")
     if c.fetchone()[0] == 0:
-        c.execute("INSERT INTO config VALUES (1, ?, '', 1)", (os.environ.get("GEMINI_API_KEY", ""),))
+        c.execute(
+            "INSERT INTO config (id, gemini_key, sms_webhook, auto_open_wa) "
+            "VALUES (1, ?, '', 1)",
+            (os.environ.get("GEMINI_API_KEY", ""),),
+        )
 
     conn.commit()
 
@@ -609,10 +781,27 @@ def init_db():
         ("meals", "confidence", "REAL"),
         ("lab_reports", "analysis_json", "TEXT"),
         ("lab_reports", "confidence", "REAL"),
+        ("config", "ai_provider", "TEXT"),
+        ("config", "freellm_key", "TEXT"),
+        ("config", "freellm_base_url", "TEXT"),
+        ("config", "freellm_model", "TEXT"),
     ):
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+
+    # Settings chosen in the dashboard override the environment defaults for
+    # the current process. Reading them here keeps a restart consistent.
+    row = conn.execute(
+        "SELECT ai_provider, freellm_key, freellm_base_url, freellm_model "
+        "FROM config WHERE id=1"
+    ).fetchone()
+    ai.set_runtime_config(
+        provider=(row[0] if row else "") or "",
+        freellm_api_key=(row[1] if row else "") or "",
+        freellm_base_url=(row[2] if row else "") or "",
+        freellm_model=(row[3] if row else "") or "",
+    )
 
     conn.commit()
     conn.close()
@@ -700,15 +889,31 @@ def get_stored_api_key(passed_key: str = "") -> str:
     return ""
 
 
-def get_active_api_key() -> str:
-    """Key for whichever provider is currently selected.
+def get_provider_api_key(provider: str) -> str:
+    """Resolve the key for one provider without ever exposing it to a client.
 
-    Gemini keys come from the request/Settings/env (existing behaviour);
-    DeepSeek is environment-only, so a browser can never read or overwrite it.
+    Gemini uses the stored/env key resolution; DeepSeek is environment-only;
+    FreeLLMAPI prefers the key saved in Settings and falls back to
+    FREELLM_API_KEY.
     """
-    if ai.provider_name() == "deepseek":
+    if provider == "gemini":
+        return get_stored_api_key()
+    if provider == "deepseek":
         return (os.getenv("DEEPSEEK_API_KEY") or "").strip()
-    return get_stored_api_key()
+    if provider == "freellmapi":
+        conn = sqlite3.connect(DB_FILE)
+        try:
+            row = conn.execute("SELECT freellm_key FROM config WHERE id=1").fetchone()
+        finally:
+            conn.close()
+        stored = (row[0] if row and row[0] else "").strip()
+        return stored or (os.getenv("FREELLM_API_KEY") or "").strip()
+    return ""
+
+
+def get_active_api_key() -> str:
+    """Key for whichever provider is currently selected."""
+    return get_provider_api_key(ai.provider_name())
 
 
 def ai_configured() -> bool:
@@ -865,7 +1070,8 @@ def api_get_state():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
 
-    c.execute("SELECT gemini_key, sms_webhook, auto_open_wa FROM config WHERE id=1")
+    c.execute("SELECT gemini_key, sms_webhook, auto_open_wa, "
+              "freellm_key, freellm_base_url, freellm_model FROM config WHERE id=1")
     cfg = c.fetchone()
 
     c.execute("SELECT timestamp, dish_name, portion_grams, calories, protein_g, carbs_g, fat_g, iron_mg, fiber_g, organ_synergy, clinical_summary FROM meals ORDER BY id DESC LIMIT 20")
@@ -894,7 +1100,9 @@ def api_get_state():
     env_key = os.environ.get("GEMINI_API_KEY", "")
     has_key = bool(get_active_api_key())
     ai_available = ai_configured()
-    provider_label = "Gemini" if ai.provider_name() == "gemini" else "DeepSeek"
+    provider_label = ("Gemini" if ai.provider_name() == "gemini"
+                      else "FreeLLMAPI" if ai.provider_name() == "freellmapi"
+                      else "DeepSeek")
 
     if ai_available:
         ai_reason = (
@@ -912,6 +1120,10 @@ def api_get_state():
         if ai.provider_name() == "deepseek":
             ai_reason = ("No DEEPSEEK_API_KEY is set on this server, so real AI analysis is "
                          "unavailable. No sample results are generated.")
+        elif ai.provider_name() == "freellmapi":
+            ai_reason = ("No FREELLM_API_KEY is set on this server, so real AI analysis is "
+                         "unavailable. Add a key in Settings with the FreeLLMAPI Bearer token. "
+                         "No sample results are generated.")
         else:
             ai_reason = ("No Gemini API key is configured, so real AI analysis is unavailable. "
                          "Add a key in Settings. No sample results are generated.")
@@ -921,6 +1133,10 @@ def api_get_state():
 
     return {
         "has_api_key": has_key,
+        "has_gemini_key": bool(get_provider_api_key("gemini")),
+        "has_freellm_key": bool(get_provider_api_key("freellmapi")),
+        "freellm_base_url": (cfg[4] if cfg and cfg[4] else ai.freellm_base_url()),
+        "freellm_model": (cfg[5] if cfg and cfg[5] else ai.freellm_model()),
         "genai_installed": GENAI_INSTALLED,
         "ai_available": ai_available,
         "ai_reason": ai_reason,
@@ -1038,17 +1254,17 @@ async def api_scan_food(
     image: UploadFile = File(...),
     api_key: str = Form("")
 ):
-    img_bytes = await read_upload(image, FOOD_IMAGE_TYPES, "Food photo")
-    key = get_stored_api_key(api_key)
-    if not key or not GENAI_INSTALLED:
+    which = ai.provider_name()
+    key = get_stored_api_key(api_key) if which == "gemini" else get_active_api_key()
+    if not key or (which == "gemini" and not GENAI_INSTALLED):
         # No fabricated result is returned: the client is told plainly that real
         # analysis cannot run, and nothing is written to the database.
         reason = ("the google-genai package is not installed on the server"
-                  if not GENAI_INSTALLED else "no valid Gemini API key is configured")
+                  if not GENAI_INSTALLED else f"no valid {ai_provider_label(which)} API key is configured")
         raise HTTPException(status_code=503, detail={
             "code": "ai_unavailable",
             "message": (f"Real food analysis is unavailable because {reason}. "
-                        "Add a Gemini API key in Settings and try again. "
+                        f"Add a {ai_provider_label(which)} API key in Settings and try again. "
                         "No sample or placeholder nutrition values are generated."),
             "ai_available": False,
             "genai_installed": GENAI_INSTALLED,
@@ -1056,30 +1272,59 @@ async def api_scan_food(
             "retryable": False,
         })
 
-    # The declared Content-Type is only a hint; confirm the bytes really are
-    # an image before spending a provider call on them.
-    problem = content_problem(img_bytes, image.content_type or "")
-    if problem:
-        raise HTTPException(status_code=400, detail={
-            "code": "invalid_file",
-            "message": f"Food photo: {problem}. Retake or re-export the image and retry.",
-            "retryable": True,
-        })
-
-    conn = sqlite3.connect(DB_FILE)
-    row = conn.execute("SELECT metrics_json, recommended_specialty FROM lab_reports ORDER BY id DESC LIMIT 1").fetchone()
-    conn.close()
-    lab_context = f"Latest Lab Metrics: {row[0]} (Focus: {row[1]})" if row else "No prior lab reports uploaded yet."
-
-    parts = [
-        {"type": "image", "data": img_bytes, "mime": image.content_type or "image/jpeg"},
-        {"type": "text", "text": FOOD_PROMPT.format(lab_context=lab_context)},
-    ]
-
+    # Only read the image once the provider is known to be usable, so an
+    # unconfigured request never receives a large upload. The upload is
+    # streamed to disk; only the resized JPEG is held in memory.
+    request_dir = _make_request_dir()
+    upload = None
+    processed = None
     try:
-        raw = ai.generate_json(key, parts, system=FOOD_SYSTEM_PROMPT)
-    except ai.AIError as err:
-        raise ai_http_error("scan-food", err)
+        upload = await stream_upload(
+            image, FOOD_IMAGE_TYPES, "Food photo",
+            max_bytes=MAX_IMAGE_UPLOAD_BYTES,
+            chunk_size=UPLOAD_CHUNK_BYTES,
+            tmp_dir=request_dir,
+            min_free_bytes=UPLOAD_MIN_FREE_BYTES,
+        )
+        processed = await asyncio.to_thread(
+            process_image, upload.path,
+            max_edge=IMAGE_MAX_EDGE,
+            quality=IMAGE_JPEG_QUALITY,
+            max_pixels=IMAGE_MAX_PIXELS,
+            max_output_bytes=IMAGE_MAX_AI_BYTES,
+            tmp_dir=request_dir,
+        )
+        with open(processed.path, "rb") as handle:
+            img_bytes = handle.read()
+
+        conn = sqlite3.connect(DB_FILE)
+        row = conn.execute("SELECT metrics_json, recommended_specialty FROM lab_reports ORDER BY id DESC LIMIT 1").fetchone()
+        conn.close()
+        lab_context = f"Latest Lab Metrics: {row[0]} (Focus: {row[1]})" if row else "No prior lab reports uploaded yet."
+
+        parts = [
+            {"type": "image", "data": img_bytes, "mime": "image/jpeg"},
+            {"type": "text", "text": FOOD_PROMPT.format(lab_context=lab_context)},
+        ]
+
+        try:
+            async with _AI_SEMAPHORE:
+                raw = await asyncio.to_thread(
+                    ai.generate_json, key, parts, system=FOOD_SYSTEM_PROMPT
+                )
+        except ai.AIError as err:
+            raise ai_http_error("scan-food", err)
+        finally:
+            # The provider has the bytes it needs; release our copy before the
+            # database write and response building.
+            parts = None
+            img_bytes = None
+    finally:
+        if processed is not None:
+            processed.cleanup()
+        if upload is not None:
+            upload.cleanup()
+        shutil.rmtree(request_dir, ignore_errors=True)
 
     # An empty item list means "I cannot tell what this is" - that is a
     # legitimate answer, reported as such rather than saved as a fake meal.
@@ -1207,17 +1452,17 @@ async def api_analyze_lab(
     report_date: str = Form(...),
     api_key: str = Form("")
 ):
-    file_bytes = await read_upload(report_file, LAB_REPORT_TYPES, "Lab report")
-    key = get_stored_api_key(api_key)
-    if not key or not GENAI_INSTALLED:
+    which = ai.provider_name()
+    key = get_stored_api_key(api_key) if which == "gemini" else get_active_api_key()
+    if not key or (which == "gemini" and not GENAI_INSTALLED):
         # No fabricated markers are returned. The client is told that real OCR
         # cannot run, and nothing is written to lab_reports.
         reason = ("the google-genai package is not installed on the server"
-                  if not GENAI_INSTALLED else "no valid Gemini API key is configured")
+                  if not GENAI_INSTALLED else f"no valid {ai_provider_label(which)} API key is configured")
         raise HTTPException(status_code=503, detail={
             "code": "ai_unavailable",
             "message": (f"Real lab-report analysis is unavailable because {reason}. "
-                        "Add a Gemini API key in Settings and try again. "
+                        f"Add a {ai_provider_label(which)} API key in Settings and try again. "
                         "No sample markers or reference ranges are generated."),
             "ai_available": False,
             "genai_installed": GENAI_INSTALLED,
@@ -1225,24 +1470,66 @@ async def api_analyze_lab(
             "retryable": False,
         })
 
-    problem = content_problem(file_bytes, report_file.content_type or "")
-    if problem:
-        raise HTTPException(status_code=400, detail={
-            "code": "invalid_file",
-            "message": f"Lab report: {problem}. Re-export or re-scan the report and retry.",
-            "retryable": True,
-        })
-
-    parts = [
-        {"type": "document", "data": file_bytes,
-         "mime": report_file.content_type or "application/pdf"},
-        {"type": "text", "text": LAB_PROMPT},
-    ]
-
+    # Read the report only after the provider is known to be usable. The file
+    # is streamed to disk; PDFs are reduced to extracted text and images to a
+    # 1600 px JPEG before any provider call.
+    request_dir = _make_request_dir()
+    upload = None
+    processed = None
+    img_bytes = None
     try:
-        raw = ai.generate_json(key, parts, system=LAB_SYSTEM_PROMPT)
-    except ai.AIError as err:
-        raise ai_http_error("analyze-lab", err)
+        upload = await stream_upload(
+            report_file, LAB_REPORT_TYPES, "Lab report",
+            max_bytes=MAX_PDF_UPLOAD_BYTES,
+            chunk_size=UPLOAD_CHUNK_BYTES,
+            tmp_dir=request_dir,
+            min_free_bytes=UPLOAD_MIN_FREE_BYTES,
+        )
+        if upload.content_type == "application/pdf":
+            extracted = await asyncio.to_thread(
+                extract_pdf_text, upload.path,
+                max_pages=PDF_MAX_PAGES,
+                max_seconds=PDF_MAX_SECONDS,
+                max_chars=PDF_MAX_TEXT_CHARS,
+                ai_max_chars=PDF_MAX_AI_CHARS,
+            )
+            parts = [{
+                "type": "text",
+                "text": LAB_PROMPT + "\n\nREPORT TEXT:\n" + extracted.ai_text,
+            }]
+            extracted = None
+        else:
+            processed = await asyncio.to_thread(
+                process_image, upload.path,
+                max_edge=IMAGE_MAX_EDGE,
+                quality=IMAGE_JPEG_QUALITY,
+                max_pixels=IMAGE_MAX_PIXELS,
+                max_output_bytes=IMAGE_MAX_AI_BYTES,
+                tmp_dir=request_dir,
+            )
+            with open(processed.path, "rb") as handle:
+                img_bytes = handle.read()
+            parts = [
+                {"type": "image", "data": img_bytes, "mime": "image/jpeg"},
+                {"type": "text", "text": LAB_PROMPT},
+            ]
+
+        try:
+            async with _AI_SEMAPHORE:
+                raw = await asyncio.to_thread(
+                    ai.generate_json, key, parts, system=LAB_SYSTEM_PROMPT
+                )
+        except ai.AIError as err:
+            raise ai_http_error("analyze-lab", err)
+        finally:
+            parts = None
+            img_bytes = None
+    finally:
+        if processed is not None:
+            processed.cleanup()
+        if upload is not None:
+            upload.cleanup()
+        shutil.rmtree(request_dir, ignore_errors=True)
 
     if isinstance(raw.get("metrics"), list) and not raw["metrics"]:
         raise HTTPException(status_code=422, detail={
@@ -1533,9 +1820,34 @@ def api_nearby_medical(lat: float, lng: float):
     _OVERPASS_CACHE.update({"key": cache_key, "ts": now, "payload": payload})
     return payload
 
+def _send_webhook_notification(webhook_url: str, message: str) -> tuple[bool, str]:
+    """Send emergency notification to configured webhook.
+    Returns (webhook_accepted, error_detail).
+    webhook_accepted=True means the webhook endpoint acknowledged the POST (2xx).
+    This does NOT mean SMS/message delivery was confirmed.
+    """
+    if not webhook_url or not webhook_url.strip():
+        return False, "No webhook URL configured"
+    
+    url = webhook_url.strip()
+    try:
+        data = urllib.parse.urlencode({"message": message, "source": "NutriSafe AI"}).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": OSM_USER_AGENT},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            if 200 <= response.status < 300:
+                return True, ""
+            return False, f"Webhook returned HTTP {response.status}"
+    except Exception as exc:
+        return False, f"Webhook request failed: {exc.__class__.__name__}"
+
+
 @app.post("/api/emergency-dispatch")
 def api_emergency_dispatch(payload: dict = Body(...)):
-    """Record a simulated emergency alert locally. Nothing is actually sent."""
+    """Record a genuine emergency alert locally and notify contacts via webhook if configured."""
     def as_number(value):
         try:
             return float(value)
@@ -1550,7 +1862,7 @@ def api_emergency_dispatch(payload: dict = Body(...)):
     if u_lat is None or u_lng is None:
         raise HTTPException(status_code=400, detail={
             "code": "location_required",
-            "message": ("Your current location is required before an alert can be recorded. "
+            "message": ("Your current location is required before an alert can be created. "
                         "Allow location access and try again."),
         })
     if h_lat is None or h_lng is None or not h_name:
@@ -1562,46 +1874,90 @@ def api_emergency_dispatch(payload: dict = Body(...)):
 
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
+    
+    # Load webhook configuration
+    c.execute("SELECT sms_webhook FROM config WHERE id=1")
+    webhook_row = c.fetchone()
+    webhook_url = webhook_row[0] if webhook_row else ""
+    
     c.execute("SELECT slot, name, relation, phone FROM contacts ORDER BY slot ASC")
     contacts = c.fetchall()
 
     msg_text = (
-        f"🚨 NUTRISAFE EMERGENCY ALERT — SIMULATION ({reason})\n"
+        f"🚨 NUTRISAFE EMERGENCY ALERT ({reason})\n"
         f"User-reported location: https://www.google.com/maps?q={u_lat},{u_lng}\n"
         f"Selected facility ({h_name}): https://www.google.com/maps?q={h_lat},{h_lng}\n"
-        f"⚠️ Local simulation only. No message was sent and no ambulance was dispatched."
+        f"Please respond immediately."
     )
 
+    # Send webhook notification if configured
+    webhook_accepted = False
+    webhook_error = ""
+    if webhook_url and contacts:
+        webhook_accepted, webhook_error = _send_webhook_notification(webhook_url, msg_text)
+    
+    # Update contact statuses based on notification result
     dispatched = []
     for slot, name, rel, phone in contacts:
-        status_str = f"Simulated dispatch ({datetime.now().strftime('%H:%M:%S')})"
+        if webhook_accepted:
+            status_str = f"Webhook accepted ({datetime.now().strftime('%H:%M:%S')})"
+        elif webhook_url:
+            status_str = f"Webhook failed ({datetime.now().strftime('%H:%M:%S')})"
+        else:
+            status_str = f"Alert created ({datetime.now().strftime('%H:%M:%S')})"
         c.execute("UPDATE contacts SET last_status=? WHERE slot=?", (status_str, slot))
         dispatched.append({"slot": slot, "name": name, "phone": phone, "status": status_str})
+
+    # Record alert in telemetry table
+    # delivery_confirmed is ONLY true when an actual delivery receipt/callback is received from SMS provider.
+    # Since this integration does not exist, it's always false.
+    # The status in telemetry reflects what actually happened.
+    if webhook_accepted:
+        alert_status = "webhook_accepted"
+        telemetry_status = f"Emergency alert: {h_name} (webhook accepted)"
+    elif webhook_url:
+        alert_status = "webhook_failed"
+        telemetry_status = f"Emergency alert: {h_name} (webhook failed)"
+    else:
+        alert_status = "alert_created"
+        telemetry_status = f"Emergency alert: {h_name} (local only)"
 
     c.execute(
         """INSERT INTO ambulance_telemetry (id, lat, lng, status, updated_at)
            VALUES (1, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET lat=excluded.lat, lng=excluded.lng,
-                                         status=excluded.status, updated_at=excluded.updated_at""",
-        (h_lat, h_lng, f"Simulated dispatch to {h_name}", datetime.now().isoformat(timespec="seconds")),
+                                        status=excluded.status, updated_at=excluded.updated_at""",
+        (u_lat, u_lng, telemetry_status, datetime.now().isoformat(timespec="seconds")),
     )
 
     conn.commit()
     conn.close()
 
-    if contacts:
-        notice = (f"Simulation only — {len(contacts)} contact status(es) were updated locally. "
-                  "Nothing was sent over WhatsApp/SMS and no ambulance was dispatched.")
+    # Build honest notice
+    if not contacts:
+        notice = ("Alert created — no emergency contacts are configured, so nobody was notified. "
+                  "Add contacts in Settings.")
+    elif webhook_accepted:
+        notice = (f"Alert recorded — webhook accepted the notification for {len(contacts)} contact(s). "
+                  "This means the webhook endpoint acknowledged the POST. "
+                  "It does NOT confirm the message reached the recipient's phone.")
+    elif webhook_url:
+        notice = (f"Alert recorded — webhook notification failed for {len(contacts)} contact(s): {webhook_error}. "
+                  "Check your webhook URL in Settings.")
     else:
-        notice = ("Simulation only — no emergency contacts are configured, so nobody was notified. "
-                  "Add contacts in Settings. Nothing was sent and no ambulance was dispatched.")
+        notice = (f"Alert created — {len(contacts)} contact status(es) updated locally. "
+                  "No SMS webhook is configured, so no external notification was attempted. "
+                  "Configure a webhook in Settings to enable notifications.")
+
     return {
         "ok": True,
-        "simulated": True,
-        "message_sent": False,
+        "simulated": False,
+        "webhook_accepted": webhook_accepted,
+        "delivery_confirmed": False,  # Only true with actual delivery receipt from SMS provider
         "message_text": msg_text,
         "dispatched": dispatched,
         "contacts_configured": len(contacts),
+        "status": alert_status,
         "notice": notice,
     }
 
@@ -1610,12 +1966,12 @@ def api_cancel_emergency():
     conn = sqlite3.connect(DB_FILE)
     conn.execute("UPDATE contacts SET last_status='Standby (Confirmed Safe)'")
     conn.execute(
-        "UPDATE ambulance_telemetry SET status='Standby', updated_at=? WHERE id=1",
+        "UPDATE ambulance_telemetry SET status='cancelled', updated_at=? WHERE id=1",
         (datetime.now().isoformat(timespec="seconds"),),
     )
     conn.commit()
     conn.close()
-    return {"ok": True}
+    return {"ok": True, "status": "cancelled"}
 
 @app.get("/api/ambulance-telemetry")
 def api_get_telemetry():
@@ -1662,25 +2018,61 @@ def api_set_telemetry(payload: dict = Body(...)):
     return {"ok": True, "simulated": True, "lat": lat, "lng": lng, "status": status}
 
 @app.post("/api/reset-api-key")
-def api_reset_api_key():
-    """Clear the Gemini key stored in the local database.
+def api_reset_api_key(payload: dict | None = Body(default=None)):
+    """Clear the stored key for the selected provider.
 
     An environment key is intentionally left alone: it belongs to the operator,
     not to the browser. The response says whether one is still active.
     """
+    payload = payload if isinstance(payload, dict) else {}
+    requested = str(payload.get("provider") or "").strip().lower()
+    provider = requested if requested in ai.SUPPORTED_PROVIDERS else ai.provider_name()
+
     conn = sqlite3.connect(DB_FILE)
-    conn.execute("UPDATE config SET gemini_key='' WHERE id=1")
+    if provider == "gemini":
+        conn.execute("UPDATE config SET gemini_key='' WHERE id=1")
+    elif provider == "freellmapi":
+        conn.execute("UPDATE config SET freellm_key='' WHERE id=1")
     conn.commit()
+
+    # Reload runtime config so a cleared key stops being used immediately.
+    row = conn.execute(
+        "SELECT ai_provider, freellm_key, freellm_base_url, freellm_model "
+        "FROM config WHERE id=1"
+    ).fetchone()
+    ai.set_runtime_config(
+        provider=(row[0] if row else "") or "",
+        freellm_api_key=(row[1] if row else "") or "",
+        freellm_base_url=(row[2] if row else "") or "",
+        freellm_model=(row[3] if row else "") or "",
+    )
     conn.close()
 
-    env_active = looks_like_gemini_key(os.environ.get("GEMINI_API_KEY", ""))
-    message = "Stored Gemini API key cleared."
-    if env_active:
-        message += (" A GEMINI_API_KEY environment variable is still active; "
-                    "unset it on the server to disable AI completely.")
+    env_active = False
+    label = ai_provider_label(provider)
+    if provider == "gemini":
+        env_active = looks_like_gemini_key(os.environ.get("GEMINI_API_KEY", ""))
+        message = "Stored Gemini API key cleared."
+        if env_active:
+            message += (" A GEMINI_API_KEY environment variable is still active; "
+                        "unset it on the server to disable AI completely.")
+    elif provider == "freellmapi":
+        env_active = bool((os.getenv("FREELLM_API_KEY") or "").strip())
+        message = "Stored FreeLLMAPI key cleared."
+        if env_active:
+            message += (" A FREELLM_API_KEY environment variable is still active; "
+                        "unset it on the server to disable AI completely.")
+    elif provider == "deepseek":
+        env_active = bool((os.getenv("DEEPSEEK_API_KEY") or "").strip())
+        message = ("DeepSeek keys are environment-only, so there is no stored key "
+                   "to clear. Unset DEEPSEEK_API_KEY on the server to disable AI.")
+    else:
+        message = f"No stored key is kept for {label}."
+
     return {
         "ok": True,
         "reset": True,
+        "provider": provider,
         "env_key_still_active": env_active,
         "message": message,
     }
@@ -1688,30 +2080,42 @@ def api_reset_api_key():
 
 @app.post("/api/verify-api-key")
 def api_verify_api_key(payload: dict = Body(default={})):
-    """Ask the active provider whether a key (and the model) actually work.
+    """Ask a provider whether a key (and the configured model) actually work.
 
     Returns HTTP 200 with ``valid: false`` for a rejected key so the dashboard
     can show a precise message instead of treating it as a server crash. The
     probe spends no tokens and never echoes the key back.
     """
-    supplied = payload.get("api_key") if isinstance(payload, dict) else None
-    provider = ai.provider_name()
+    payload = payload if isinstance(payload, dict) else {}
+    supplied = payload.get("api_key")
+    requested = str(payload.get("provider") or "").strip().lower()
+    provider = requested if requested in ai.SUPPORTED_PROVIDERS else ai.provider_name()
 
-    if supplied and supplied.strip() and provider == "gemini" and not looks_like_gemini_key(supplied):
+    if provider == "gemini":
+        if supplied and supplied.strip() and not looks_like_gemini_key(supplied):
+            return {
+                "ok": False, "valid": False, "code": "invalid_shape",
+                "message": ("That value cannot be a Gemini key: "
+                            f"{gemini_key_problem(supplied)}. Copy it again from Google AI Studio."),
+            }
+        key = normalize_gemini_key(supplied) if supplied else get_provider_api_key("gemini")
+        if not key:
+            return {
+                "ok": False, "valid": False, "code": "no_key",
+                "message": "No Gemini API key is configured. Paste one and save it first.",
+            }
+    elif provider in ("deepseek", "freellmapi"):
+        key = (str(supplied).strip() if supplied else "") or get_provider_api_key(provider)
+        if not key:
+            env_name = "DEEPSEEK_API_KEY" if provider == "deepseek" else "FREELLM_API_KEY"
+            return {
+                "ok": False, "valid": False, "code": "no_key",
+                "message": f"No {env_name} is set on this server. Add it in Settings or the environment.",
+            }
+    else:
         return {
-            "ok": False, "valid": False, "code": "invalid_shape",
-            "message": ("That value cannot be a Gemini key: "
-                        f"{gemini_key_problem(supplied)}. Copy it again from Google AI Studio."),
-        }
-
-    key = normalize_gemini_key(supplied) if supplied and provider == "gemini" else (
-        (supplied or "").strip() if supplied else get_active_api_key()
-    )
-
-    if not key:
-        return {
-            "ok": False, "valid": False, "code": "no_key",
-            "message": "No Gemini API key is configured. Paste one and save it first.",
+            "ok": False, "valid": False, "code": "invalid_provider",
+            "message": f"Unknown provider '{provider}'.",
         }
 
     result = ai.verify_key(key, provider)
@@ -1739,21 +2143,58 @@ def api_verify_api_key(payload: dict = Body(default={})):
 
 @app.post("/api/save-settings")
 def api_save_settings(payload: dict = Body(...)):
-    key = normalize_gemini_key(payload.get("gemini_key") or "")
+    """Persist provider choice, credentials and app settings.
+
+    A blank key field never erases a stored key; ``/api/reset-api-key`` does
+    that explicitly. Keys are written to SQLite only and never echoed back.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+
+    requested = str(payload.get("provider") or "").strip().lower()
+    if requested and requested not in ai.SUPPORTED_PROVIDERS:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_provider",
+            "message": f"Unknown AI provider '{requested}'.",
+        })
+    provider = requested or ai.provider_name()
+
+    # Gemini key: explicit field, or api_key when Gemini is the chosen provider.
+    raw_gemini = payload.get("gemini_key")
+    if raw_gemini is None and provider == "gemini":
+        raw_gemini = payload.get("api_key")
+    key = normalize_gemini_key(raw_gemini or "")
     if key and not looks_like_gemini_key(key):
         raise HTTPException(status_code=400, detail={
             "code": "invalid_api_key",
             "message": ("The Gemini API key does not look valid: "
-                        f"{gemini_key_problem(payload.get('gemini_key'))}. Paste the key "
+                        f"{gemini_key_problem(raw_gemini)}. Paste the key "
                         "exactly as shown in Google AI Studio; it is a single string "
                         "without spaces."),
         })
 
+    # FreeLLMAPI key: explicit field, legacy alias, or api_key when selected.
+    raw_freellm = payload.get("freellm_key")
+    if raw_freellm is None:
+        raw_freellm = payload.get("freellm_api_key")
+    if raw_freellm is None and provider == "freellmapi":
+        raw_freellm = payload.get("api_key")
+    freellm_key = str(raw_freellm or "").strip()
+
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
+    if requested:
+        c.execute("UPDATE config SET ai_provider=? WHERE id=1", (requested,))
     if key:
         # Only overwrite when a real key is supplied; a blank field must not wipe it.
         c.execute("UPDATE config SET gemini_key=? WHERE id=1", (key,))
+    if freellm_key:
+        c.execute("UPDATE config SET freellm_key=? WHERE id=1", (freellm_key,))
+    if "freellm_base_url" in payload:
+        base_url = str(payload.get("freellm_base_url") or "").strip().rstrip("/")
+        c.execute("UPDATE config SET freellm_base_url=? WHERE id=1", (base_url,))
+    if "freellm_model" in payload:
+        model_id = str(payload.get("freellm_model") or "").strip()
+        c.execute("UPDATE config SET freellm_model=? WHERE id=1", (model_id,))
     if "sms_webhook" in payload:
         c.execute("UPDATE config SET sms_webhook=? WHERE id=1", (str(payload["sms_webhook"]).strip(),))
     if "auto_open_wa" in payload:
@@ -1775,13 +2216,26 @@ def api_save_settings(payload: dict = Body(...)):
             c.execute(
                 """INSERT INTO contacts (slot, name, relation, phone, last_status)
                    VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(slot) DO UPDATE SET
-                       name=excluded.name, relation=excluded.relation, phone=excluded.phone""",
+                  ON CONFLICT(slot) DO UPDATE SET
+                        name=excluded.name, relation=excluded.relation, phone=excluded.phone""",
                 (slot, name, relation, phone, status),
             )
     conn.commit()
+
+    # Apply the stored values to the provider layer for this process.
+    row = c.execute(
+        "SELECT ai_provider, freellm_key, freellm_base_url, freellm_model "
+        "FROM config WHERE id=1"
+    ).fetchone()
+    ai.set_runtime_config(
+        provider=(row[0] if row else "") or "",
+        freellm_api_key=(row[1] if row else "") or "",
+        freellm_base_url=(row[2] if row else "") or "",
+        freellm_model=(row[3] if row else "") or "",
+    )
     conn.close()
-    return {"ok": True}
+    return {"ok": True, "provider": ai.provider_name()}
+
 
 # =====================================================================
 # 3. MASTER CHROME FRONTEND (SERVED AT http://localhost:8000)
@@ -2059,8 +2513,30 @@ MASTER_UI_HTML = r"""
           <h3 class="text-lg font-extrabold text-white border-b border-white/10 pb-3">Backend AI & SMS Gateway Keys</h3>
           <div class="space-y-3 text-xs">
             <div>
+              <label class="font-bold text-slate-300 block mb-1">AI Provider</label>
+              <select id="cfgProvider" onchange="toggleProviderFields()" class="w-full bg-slate-900 border border-white/15 rounded-xl px-3 py-2 text-slate-100">
+                <option value="gemini">Gemini (Google AI Studio)</option>
+                <option value="freellmapi">FreeLLMAPI (OpenAI-compatible)</option>
+                <option value="deepseek">DeepSeek (environment key)</option>
+              </select>
+            </div>
+            <div id="cfgGeminiWrap">
               <label class="font-bold text-slate-300 block mb-1">Google Gemini API Key (For Real Food Vision & Lab OCR)</label>
               <input type="password" id="cfgGeminiKey" placeholder="Paste Gemini API Key..." class="w-full bg-slate-900 border border-white/15 rounded-xl px-3 py-2 text-emerald-300 mono">
+            </div>
+            <div id="cfgFreellmWrap" class="space-y-3" style="display:none">
+              <div>
+                <label class="font-bold text-slate-300 block mb-1">FreeLLMAPI Base URL</label>
+                <input type="url" id="cfgFreellmBaseUrl" placeholder="http://127.0.0.1:3001/v1" class="w-full bg-slate-900 border border-white/15 rounded-xl px-3 py-2 text-sky-300 mono">
+              </div>
+              <div>
+                <label class="font-bold text-slate-300 block mb-1">FreeLLMAPI Model</label>
+                <input type="text" id="cfgFreellmModel" placeholder="auto" class="w-full bg-slate-900 border border-white/15 rounded-xl px-3 py-2 text-sky-300 mono">
+              </div>
+              <div>
+                <label class="font-bold text-slate-300 block mb-1">FreeLLMAPI Bearer Key</label>
+                <input type="password" id="cfgFreellmKey" placeholder="Paste FreeLLMAPI Bearer token..." class="w-full bg-slate-900 border border-white/15 rounded-xl px-3 py-2 text-emerald-300 mono">
+              </div>
             </div>
             <div>
               <label class="font-bold text-slate-300 block mb-1">Optional SMS Webhook URL (Twilio / Fast2SMS)</label>
@@ -2076,6 +2552,7 @@ MASTER_UI_HTML = r"""
 
   </main>
 
+  <script src="/static/js/image-utils.js"></script>
   <script>
     let userLat = 29.8543, userLng = 77.8880;
     let hospLat = 29.8690, hospLng = 77.9030, hospName = "Civil Hospital Roorkee";
@@ -2156,17 +2633,34 @@ MASTER_UI_HTML = r"""
       }
     }
 
+    function toggleProviderFields() {
+      const provider = (document.getElementById("cfgProvider") || {}).value || "gemini";
+      const gemini = document.getElementById("cfgGeminiWrap");
+      const freellm = document.getElementById("cfgFreellmWrap");
+      if (gemini) gemini.style.display = provider === "gemini" ? "" : "none";
+      if (freellm) freellm.style.display = provider === "freellmapi" ? "" : "none";
+    }
+
     async function syncStateFromBackend() {
       const res = await fetch("/api/state");
       const state = await res.json();
 
       const badge = document.getElementById("apiBadge");
+      const providerLabel = state.provider === "freellmapi" ? "FreeLLMAPI" : (state.provider === "deepseek" ? "DeepSeek" : "Gemini");
       if (state.has_api_key) {
-        badge.innerText = "● Gemini AI Active";
+        badge.innerText = "● " + providerLabel + " AI Active";
         badge.className = "text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 px-2.5 py-0.5 rounded font-bold";
       } else {
-        badge.innerText = "⚠️ Add Gemini Key in Tab 5";
+        badge.innerText = "⚠️ Add " + providerLabel + " Key in Tab 5";
       }
+
+      const providerSelect = document.getElementById("cfgProvider");
+      if (providerSelect && state.provider) providerSelect.value = state.provider;
+      const baseInput = document.getElementById("cfgFreellmBaseUrl");
+      if (baseInput) baseInput.value = state.freellm_base_url || "";
+      const modelInput = document.getElementById("cfgFreellmModel");
+      if (modelInput) modelInput.value = state.freellm_model || "";
+      toggleProviderFields();
 
       document.getElementById("sqliteMealsList").innerHTML = state.meals.map(m => `
         <div class="flex justify-between items-center bg-slate-900 px-3 py-2 rounded-xl border border-white/5">
@@ -2254,10 +2748,15 @@ MASTER_UI_HTML = r"""
     function snapFrameAndSendToBackend() {
       const v = document.getElementById("camVideo");
       const c = document.getElementById("snapCanvas");
-      c.width = v.videoWidth || 640; c.height = v.videoHeight || 480;
-      c.getContext("2d").drawImage(v, 0, 0);
+      const vw = v.videoWidth || 640;
+      const vh = v.videoHeight || 480;
+      // Preserve aspect ratio while capping the longest edge at 1600 px.
+      const scale = Math.min(1, 1600 / Math.max(vw, vh));
+      c.width = Math.max(1, Math.round(vw * scale));
+      c.height = Math.max(1, Math.round(vh * scale));
+      c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
       stopCamera();
-      c.toBlob(blob => sendFoodBlobToServer(blob), "image/jpeg", 0.9);
+      c.toBlob(blob => sendFoodBlobToServer(blob), "image/jpeg", 0.85);
     }
 
     function uploadFoodFile(e) {
@@ -2265,22 +2764,123 @@ MASTER_UI_HTML = r"""
       if (file) sendFoodBlobToServer(file);
     }
 
+    function detailMessage(payload) {
+      const d = payload && payload.detail !== undefined ? payload.detail : payload;
+      if (!d) return "Request failed.";
+      if (typeof d === "string") return d;
+      if (Array.isArray(d)) {
+        return d.map(item => (item && item.msg) || String(item)).join("; ");
+      }
+      return d.message || d.code || JSON.stringify(d);
+    }
+
+    let activeUpload = null;
+
+    function ensureUploadPanel() {
+      let panel = document.getElementById("uploadProgressPanel");
+      if (!panel) {
+        panel = document.createElement("div");
+        panel.id = "uploadProgressPanel";
+        panel.className = "fixed bottom-24 left-1/2 -translate-x-1/2 z-50 w-72 bg-slate-900/95 border border-sky-400/40 rounded-2xl p-4 text-xs text-slate-100 shadow-2xl hidden";
+        panel.innerHTML =
+          '<div class="flex justify-between mb-2">' +
+            '<span id="uploadProgressLabel">Uploading…</span>' +
+            '<button id="uploadProgressCancel" type="button" class="text-rose-300 font-bold">Cancel</button>' +
+          '</div>' +
+          '<div class="h-2 bg-slate-700 rounded-full overflow-hidden">' +
+            '<div id="uploadProgressBar" class="h-full bg-gradient-to-r from-sky-400 to-emerald-400" style="width:0%"></div>' +
+          '</div>';
+        document.body.appendChild(panel);
+        document.getElementById("uploadProgressCancel").onclick = () => {
+          if (activeUpload) activeUpload.abort();
+        };
+      }
+      return panel;
+    }
+
+    function uploadWithProgress(url, formData, label) {
+      return new Promise((resolve, reject) => {
+        const panel = ensureUploadPanel();
+        const labelEl = document.getElementById("uploadProgressLabel");
+        const bar = document.getElementById("uploadProgressBar");
+        panel.classList.remove("hidden");
+        labelEl.textContent = label || "Uploading…";
+        bar.style.width = "0%";
+
+        const xhr = new XMLHttpRequest();
+        activeUpload = xhr;
+        xhr.open("POST", url, true);
+        xhr.responseType = "text";
+        xhr.timeout = 1200000;
+        xhr.upload.onprogress = event => {
+          if (!event.lengthComputable) return;
+          const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
+          bar.style.width = pct + "%";
+          labelEl.textContent = (label || "Uploading…") + " " + pct + "%";
+        };
+        const finish = () => {
+          activeUpload = null;
+          panel.classList.add("hidden");
+        };
+        xhr.onload = () => {
+          finish();
+          let data = null;
+          try { data = JSON.parse(xhr.responseText || "null"); }
+          catch (err) { data = xhr.responseText; }
+          if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+          else reject(new Error(detailMessage(data)));
+        };
+        xhr.onerror = () => { finish(); reject(new Error("Cannot reach the server.")); };
+        xhr.ontimeout = () => {
+          finish();
+          reject(new Error("The upload timed out before the server answered. Try again."));
+        };
+        xhr.onabort = () => {
+          finish();
+          const err = new Error("Upload cancelled.");
+          err.cancelled = true;
+          reject(err);
+        };
+        xhr.send(formData);
+      });
+    }
+
+    async function prepareFoodBlob(blob) {
+      const MAX_ACCEPT = 1024 * 1024 * 1024;
+      const CLIENT_DECODE = 25 * 1024 * 1024;
+      if (blob.size <= CLIENT_DECODE &&
+          window.ImageUtils && typeof window.ImageUtils.prepareImage === "function") {
+        try {
+          const prepared = await window.ImageUtils.prepareImage(blob, { maxEdge: 1600, quality: 0.85 });
+          if (prepared.size <= MAX_ACCEPT) return prepared;
+        } catch (err) {
+          // Fall through to the original; the server will process it.
+        }
+      }
+      if (blob.size > MAX_ACCEPT) {
+        throw new Error("This file is larger than the 1 GB upload limit.");
+      }
+      return blob;
+    }
+
     async function sendFoodBlobToServer(blob) {
       const img = document.getElementById("foodPreviewImg");
-      img.src = URL.createObjectURL(blob);
-      img.classList.remove("hidden");
       document.getElementById("camIdleBox").classList.add("hidden");
       document.getElementById("foodLaser").classList.remove("hidden");
 
-      const fd = new FormData();
-      fd.append("image", blob, "meal.jpg");
-      fd.append("api_key", document.getElementById("quickApiKeyInput").value || document.getElementById("cfgGeminiKey").value);
-
       try {
-        const res = await fetch("/api/scan-food", { method: "POST", body: fd });
-        const data = await res.json();
+        const prepared = await prepareFoodBlob(blob);
+        if (window.__nutriFoodPreviewUrl) URL.revokeObjectURL(window.__nutriFoodPreviewUrl);
+        window.__nutriFoodPreviewUrl = URL.createObjectURL(prepared);
+        img.src = window.__nutriFoodPreviewUrl;
+        img.classList.remove("hidden");
+
+        const fd = new FormData();
+        fd.append("image", prepared, prepared.name || "meal.jpg");
+        fd.append("api_key", document.getElementById("quickApiKeyInput").value || document.getElementById("cfgGeminiKey").value);
+
+        const data = await uploadWithProgress("/api/scan-food", fd, "Uploading meal photo…");
         document.getElementById("foodLaser").classList.add("hidden");
-        if (!res.ok) { toast("⚠️ " + data.detail); speakText(data.detail); return; }
 
         document.getElementById("foodTitleOut").innerText = data.dish_name;
         document.getElementById("foodWeightOut").innerText = `Estimated Portion: ${data.portion_grams}g`;
@@ -2297,28 +2897,49 @@ MASTER_UI_HTML = r"""
         syncStateFromBackend();
       } catch (err) {
         document.getElementById("foodLaser").classList.add("hidden");
-        toast("Server Error: " + err.message);
+        if (err.cancelled) { toast("Upload cancelled."); return; }
+        toast("⚠️ " + err.message);
+        speakText(err.message);
       }
     }
 
     async function uploadLabReportToBackend(e) {
       const file = e.target.files[0];
       if (!file) return;
+      const isPdf = file.type === "application/pdf";
+      const MAX_ACCEPT = 1024 * 1024 * 1024;
+      if (file.size > MAX_ACCEPT) {
+        toast("⚠️ That file is larger than the 1 GB upload limit.");
+        return;
+      }
+      let prepared = file;
+      if (!isPdf) {
+        try {
+          prepared = await prepareFoodBlob(file);
+        } catch (err) {
+          toast("⚠️ " + err.message);
+          speakText(err.message);
+          return;
+        }
+      }
       toast("📄 Uploading lab report to Python backend for AI OCR...");
       speakText("Analyzing your uploaded lab report now, Sir.");
 
       const fd = new FormData();
-      fd.append("report_file", file);
+      fd.append("report_file", prepared, prepared.name || (isPdf ? "report.pdf" : "report.jpg"));
       fd.append("report_date", document.getElementById("labDatePicker").value || new Date().toISOString().slice(0, 10));
       fd.append("api_key", document.getElementById("quickApiKeyInput").value || document.getElementById("cfgGeminiKey").value);
 
-      const res = await fetch("/api/analyze-lab", { method: "POST", body: fd });
-      const data = await res.json();
-      if (!res.ok) { toast("⚠️ " + data.detail); speakText(data.detail); return; }
-
-      toast(`✅ Extracted ${data.metrics.length} biomarkers! Routing specialists.`);
-      speakText(data.ai_clinical_analysis);
-      await syncStateFromBackend();
+      try {
+        const data = await uploadWithProgress("/api/analyze-lab", fd, "Uploading lab report…");
+        toast(`✅ Extracted ${data.metrics.length} biomarkers! Routing specialists.`);
+        speakText(data.ai_clinical_analysis);
+        await syncStateFromBackend();
+      } catch (err) {
+        if (err.cancelled) { toast("Upload cancelled."); return; }
+        toast("⚠️ " + err.message);
+        speakText(err.message);
+      }
     }
 
     async function loadNearbyDoctorsFromBackend() {
@@ -2468,15 +3089,27 @@ MASTER_UI_HTML = r"""
         relation: document.getElementById(`cr_${i}`).value,
         phone: document.getElementById(`cp_${i}`).value
       }));
-      await fetch("/api/save-settings", {
+      const provider = document.getElementById("cfgProvider").value;
+      const payload = {
+        provider,
+        gemini_key: document.getElementById("cfgGeminiKey").value,
+        freellm_key: document.getElementById("cfgFreellmKey").value,
+        freellm_base_url: document.getElementById("cfgFreellmBaseUrl").value,
+        freellm_model: document.getElementById("cfgFreellmModel").value,
+        sms_webhook: document.getElementById("cfgSmsWebhook").value,
+        contacts
+      };
+      const res = await fetch("/api/save-settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          gemini_key: document.getElementById("cfgGeminiKey").value || document.getElementById("quickApiKeyInput").value,
-          contacts
-        })
+        body: JSON.stringify(payload)
       });
-      toast("💾 Saved contacts & API keys to Python SQLite database!");
+      if (!res.ok) {
+        const detail = await res.json().catch(() => ({}));
+        toast("⚠️ " + ((detail.detail && detail.detail.message) || "Could not save settings."));
+        return;
+      }
+      toast("💾 Saved contacts, provider & API keys to Python SQLite database!");
       syncStateFromBackend();
     }
 

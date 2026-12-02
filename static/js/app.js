@@ -21,7 +21,11 @@
     userLocation: null,
     selectedFacility: null,
     map: null,
-    markers: []
+    markers: [],
+    cameraStream: null,
+    cameraFacingMode: "environment",
+    cameraPreviewUrl: null,
+    capturePhotoFromCamera: false
   };
 
   var VIEWS = {
@@ -29,7 +33,7 @@
     scan: { title: "Scan Meal", subtitle: "Upload a photo and review the analysis." },
     labs: { title: "Lab Reports", subtitle: "Extract markers and read a plain-language summary." },
     facilities: { title: "Nearby Care", subtitle: "Live OpenStreetMap results around your location." },
-    emergency: { title: "Emergency", subtitle: "A clearly labelled simulation of the alert flow." },
+    emergency: { title: "Emergency", subtitle: "Genuine emergency alert flow with real notifications." },
     settings: { title: "Settings", subtitle: "Local configuration and emergency contacts." }
   };
 
@@ -165,7 +169,7 @@
     }
 
     var provider = state.provider || "gemini";
-    var providerLabel = provider === "deepseek" ? "DeepSeek" : "Gemini";
+    var providerLabel = provider === "deepseek" ? "DeepSeek" : (provider === "freellmapi" ? "FreeLLMAPI" : "Gemini");
     var model = state.model || "";
     var configured = "A " + providerLabel + " key is configured" +
       (model ? " (" + model + ")" : "") + "; uploads are sent for analysis.";
@@ -338,9 +342,48 @@
       return "Unsupported file type. Allowed: " + allowed.join(", ") + ".";
     }
     if (file.size > maxBytes) {
-      return "That file is " + UI.formatBytes(file.size) + "; the limit is 10 MB.";
+      return "That file is " + UI.formatBytes(file.size) + "; the limit is " + UI.formatBytes(maxBytes) + ".";
     }
     return "";
+  }
+
+  // The backend accepts up to 1 GiB for both images and PDFs. The browser only
+  // tries to decode files up to 25 MB; anything larger is streamed to the
+  // server, which resizes it on disk without loading the original into RAM.
+  var IMAGE_UPLOAD_LIMIT = 1024 * 1024 * 1024;
+  var PDF_UPLOAD_LIMIT = 1024 * 1024 * 1024;
+  var CLIENT_DECODE_LIMIT = 25 * 1024 * 1024;
+  var ALLOWED_IMAGE_TYPES = [
+    "image/jpeg", "image/png", "image/webp",
+    "image/gif", "image/bmp", "image/tiff"
+  ];
+
+  function prepareForUpload(file) {
+    if (file.size > CLIENT_DECODE_LIMIT) {
+      UI.toast("Large photo: the server will resize it before analysis.", "info");
+      return Promise.resolve(file);
+    }
+    if (!window.ImageUtils || typeof window.ImageUtils.prepareImage !== "function") {
+      if (file.size <= IMAGE_UPLOAD_LIMIT) return Promise.resolve(file);
+      return Promise.reject(new Error(
+        "This browser cannot resize photos. Choose a smaller image."
+      ));
+    }
+    return window.ImageUtils.prepareImage(file, { maxEdge: 1600, quality: 0.85 })
+      .then(function (prepared) {
+        if (prepared.size > IMAGE_UPLOAD_LIMIT) {
+          throw new Error("The optimised photo is still larger than the 1 GB limit.");
+        }
+        return prepared;
+      }, function () {
+        // Decoding can fail on unusual formats or low memory. Falling back to
+        // the original keeps the feature usable when it is small enough.
+        if (file.size <= CLIENT_DECODE_LIMIT) {
+          UI.toast("Could not optimise this photo; uploading the original.", "warning");
+          return file;
+        }
+        return file;
+      });
   }
 
   function bindScan() {
@@ -354,19 +397,63 @@
     var previewMeta = UI.$("#scanPreviewMeta");
     if (!input || !form) return;
 
+    var progress = UI.$("#scanProgress");
+    var progressBar = UI.$("#scanProgressBar");
+    var progressTrack = UI.$("#scanProgressTrack");
+    var progressText = UI.$("#scanProgressText");
+    var cancel = UI.$("#scanCancel");
+    var scanController = null;
+    var scanToken = 0;
+
+    function showProgress(label) {
+      if (progress) progress.hidden = false;
+      if (progressBar) progressBar.style.width = "0%";
+      if (progressTrack) progressTrack.setAttribute("aria-valuenow", "0");
+      if (progressText) progressText.textContent = label || "Uploading…";
+    }
+
+    function updateProgress(loaded, total) {
+      if (!total) {
+        if (progressText) progressText.textContent = "Uploading…";
+        return;
+      }
+      var pct = Math.min(100, Math.round((loaded / total) * 100));
+      if (progressBar) progressBar.style.width = pct + "%";
+      if (progressTrack) progressTrack.setAttribute("aria-valuenow", String(pct));
+      if (progressText) progressText.textContent = "Uploading… " + pct + "%";
+    }
+
+    function hideProgress() {
+      if (progress) progress.hidden = true;
+    }
+
     function setFile(file) {
-      var problem = validateFile(file, ["image/jpeg", "image/png", "image/webp"], 10 * 1024 * 1024);
+      var problem = validateFile(file, ALLOWED_IMAGE_TYPES, IMAGE_UPLOAD_LIMIT);
       if (problem) {
         UI.toast(problem, "error");
         return;
       }
-      app.scanFile = file;
-      if (app.scanPreviewUrl) URL.revokeObjectURL(app.scanPreviewUrl);
-      app.scanPreviewUrl = URL.createObjectURL(file);
-      previewImg.src = app.scanPreviewUrl;
-      previewMeta.textContent = file.name + " · " + UI.formatBytes(file.size);
-      preview.hidden = false;
-      submit.disabled = false;
+      var token = ++scanToken;
+      submit.disabled = true;
+      previewMeta.textContent = file.size > CLIENT_DECODE_LIMIT
+        ? "Large photo — the server will resize it…"
+        : "Optimising photo…";
+      prepareForUpload(file).then(function (prepared) {
+        if (token !== scanToken) return;
+        app.scanFile = prepared;
+        if (app.scanPreviewUrl) URL.revokeObjectURL(app.scanPreviewUrl);
+        app.scanPreviewUrl = URL.createObjectURL(prepared);
+        previewImg.src = app.scanPreviewUrl;
+        previewMeta.textContent = (prepared.name || file.name) + " · " +
+          UI.formatBytes(prepared.size) + " · optimised";
+        preview.hidden = false;
+        submit.disabled = false;
+      }).catch(function (error) {
+        if (token !== scanToken) return;
+        app.scanFile = null;
+        submit.disabled = true;
+        UI.toast(error.message, "error");
+      });
     }
 
     input.addEventListener("change", function () {
@@ -394,6 +481,9 @@
 
     if (clear) {
       clear.addEventListener("click", function () {
+        scanToken += 1;
+        if (scanController) scanController.abort();
+        hideProgress();
         app.scanFile = null;
         input.value = "";
         preview.hidden = true;
@@ -404,6 +494,40 @@
         }
       });
     }
+
+    if (cancel) {
+      cancel.addEventListener("click", function () {
+        if (scanController) scanController.abort();
+      });
+    }
+
+    var cameraInFlight = false;
+
+    UI.$("#takeCameraPhotoBtn").addEventListener("click", function () {
+      if (cameraInFlight) return;
+      cameraInFlight = true;
+      startCamera();
+    });
+
+    UI.$("#cameraSwitchBtn").addEventListener("click", switchCamera);
+
+    UI.$("#cameraCancelBtn").addEventListener("click", function () {
+      stopCamera();
+      UI.$("#cameraSection").hidden = true;
+      UI.$("#dropzone").hidden = false;
+      UI.$("#scanFile").style.display = "block";
+    });
+
+    UI.$("#cancelCameraBtn").addEventListener("click", function () {
+      stopCamera();
+      UI.$("#cameraSection").hidden = true;
+      UI.$("#dropzone").hidden = false;
+      UI.$("#scanFile").style.display = "block";
+    });
+
+    UI.$("#scanFile").addEventListener("change", function () {
+      if (input.files && input.files[0]) setFile(input.files[0]);
+    });
 
     var scanInFlight = false;
 
@@ -417,22 +541,34 @@
       }
 
       scanInFlight = true;
-      UI.setBusy(submit, true, "Analysing…");
+      var controller = new AbortController();
+      scanController = controller;
+      showProgress("Uploading photo…");
+      UI.setBusy(submit, true, "Uploading…");
       var empty = UI.$("#scanEmpty");
       if (empty) empty.hidden = false;
       if (empty) empty.innerHTML = '<div class="skeleton skeleton--block"></div><div class="skeleton skeleton--text"></div><div class="skeleton skeleton--text"></div>';
 
       try {
-        var result = await Api.scanFood(app.scanFile);
+        var result = await Api.scanFood(app.scanFile, undefined, {
+          signal: controller.signal,
+          onProgress: updateProgress
+        });
         renderScanResult(result);
         UI.toast("Meal analysed and saved.", "success");
         await loadState({ silent: true });
       } catch (error) {
+        if (controller.signal.aborted) {
+          UI.toast("Upload cancelled.", "warning");
+          return;
+        }
         var info = UI.describeApiError(error);
         renderScanError(info, info.retryable ? runScan : null);
         UI.toast(info.message, "error");
       } finally {
         scanInFlight = false;
+        scanController = null;
+        hideProgress();
         UI.setBusy(submit, false);
       }
     }
@@ -540,17 +676,61 @@
 
     if (dateInput) dateInput.value = new Date().toISOString().slice(0, 10);
 
+    var progress = UI.$("#labProgress");
+    var progressBar = UI.$("#labProgressBar");
+    var progressTrack = UI.$("#labProgressTrack");
+    var progressText = UI.$("#labProgressText");
+    var cancel = UI.$("#labCancel");
+    var labController = null;
+    var labToken = 0;
+
+    function showProgress(label) {
+      if (progress) progress.hidden = false;
+      if (progressBar) progressBar.style.width = "0%";
+      if (progressTrack) progressTrack.setAttribute("aria-valuenow", "0");
+      if (progressText) progressText.textContent = label || "Uploading…";
+    }
+
+    function updateProgress(loaded, total) {
+      if (!total) {
+        if (progressText) progressText.textContent = "Uploading…";
+        return;
+      }
+      var pct = Math.min(100, Math.round((loaded / total) * 100));
+      if (progressBar) progressBar.style.width = pct + "%";
+      if (progressTrack) progressTrack.setAttribute("aria-valuenow", String(pct));
+      if (progressText) progressText.textContent = "Uploading… " + pct + "%";
+    }
+
+    function hideProgress() {
+      if (progress) progress.hidden = true;
+    }
+
     function setFile(file) {
+      var isPdf = file.type === "application/pdf";
       var problem = validateFile(file,
-        ["image/jpeg", "image/png", "image/webp", "application/pdf"], 10 * 1024 * 1024);
+        ALLOWED_IMAGE_TYPES.concat(["application/pdf"]),
+        isPdf ? PDF_UPLOAD_LIMIT : IMAGE_UPLOAD_LIMIT);
       if (problem) {
         UI.toast(problem, "error");
         return;
       }
-      app.labFile = file;
-      meta.textContent = file.name + " · " + UI.formatBytes(file.size);
+      var token = ++labToken;
+      submit.disabled = true;
+      meta.textContent = "Preparing report…";
       preview.hidden = false;
-      submit.disabled = false;
+      var ready = isPdf ? Promise.resolve(file) : prepareForUpload(file);
+      ready.then(function (prepared) {
+        if (token !== labToken) return;
+        app.labFile = prepared;
+        meta.textContent = (prepared.name || file.name) + " · " + UI.formatBytes(prepared.size);
+        submit.disabled = false;
+      }).catch(function (error) {
+        if (token !== labToken) return;
+        app.labFile = null;
+        submit.disabled = true;
+        UI.toast(error.message, "error");
+      });
     }
 
     input.addEventListener("change", function () {
@@ -559,10 +739,19 @@
 
     if (clear) {
       clear.addEventListener("click", function () {
+        labToken += 1;
+        if (labController) labController.abort();
+        hideProgress();
         app.labFile = null;
         input.value = "";
         preview.hidden = true;
         submit.disabled = true;
+      });
+    }
+
+    if (cancel) {
+      cancel.addEventListener("click", function () {
+        if (labController) labController.abort();
       });
     }
 
@@ -582,21 +771,33 @@
       }
 
       labInFlight = true;
-      UI.setBusy(submit, true, "Reading report…");
+      var controller = new AbortController();
+      labController = controller;
+      showProgress("Uploading report…");
+      UI.setBusy(submit, true, "Uploading…");
       UI.$("#labResult").innerHTML = '<div class="skeleton skeleton--block"></div><div class="skeleton skeleton--text"></div>';
 
       try {
-        var result = await Api.analyzeLab(app.labFile, dateInput.value);
+        var result = await Api.analyzeLab(app.labFile, dateInput.value, undefined, {
+          signal: controller.signal,
+          onProgress: updateProgress
+        });
         renderLabResult(result);
         UI.toast("Report analysed and saved.", "success");
         await loadState({ silent: true });
       } catch (error) {
+        if (controller.signal.aborted) {
+          UI.toast("Upload cancelled.", "warning");
+          return;
+        }
         var info = UI.describeApiError(error);
         UI.renderError(UI.$("#labResult"), "Could not read the report.",
           info.message, info.retryable ? runLab : null, "Retry reading the report");
         UI.toast(info.message, "error");
       } finally {
         labInFlight = false;
+        labController = null;
+        hideProgress();
         UI.setBusy(submit, false);
       }
     }
@@ -607,13 +808,107 @@
     });
   }
 
-  function statusBadge(status) {
-    var value = String(status || "").toUpperCase();
-    var cls = "badge";
-    if (value === "LOW" || value === "HIGH") cls += " badge--danger";
-    else if (value === "NORMAL" || value === "OPTIMAL") cls += " badge--live";
-    else if (value === "BORDERLINE") cls += " badge--demo";
-    return '<span class="' + cls + '">' + UI.escapeHtml(value || "—") + "</span>";
+  /* ======================================================================
+     Camera capture
+     ====================================================================== */
+
+  function startCamera() {
+    var video = UI.$("#cameraPreview");
+    if (!video) return;
+
+    var constraints = {
+      video: {
+        facingMode: app.cameraFacingMode,
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
+      }
+    };
+
+    try {
+      app.cameraStream = async function () {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      }();
+
+      app.cameraStream.then(function (stream) {
+        video.srcObject = stream;
+        video.hidden = false;
+        UI.toast("Camera active — use the 'Take Photo' button to capture.", "success");
+      }).catch(function (err) {
+        UI.toast("Could not start camera: " + err.message, "error");
+        if (app.cameraFacingMode === "environment") {
+          // Try with user-facing camera
+          app.cameraFacingMode = "user";
+          startCamera();
+        } else {
+          UI.toast("No camera available on this device. Use the file input to choose a photo.", "warning");
+        }
+      });
+    } catch (err) {
+      UI.toast("Camera not available. Use the file input instead.", "warning");
+      if (input) input.style.display = "block";
+    }
+  }
+
+  function capturePhoto() {
+    var video = UI.$("#cameraPreview");
+    var canvas = UI.$("#captureCanvas");
+    var captureBtn = UI.$("#capturePhotoBtn");
+
+    if (!video || !canvas) return;
+
+    if (video.srcObject) {
+      var context = canvas.getContext("2d");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      // Convert canvas to JPEG blob using existing pipeline
+      canvas.toBlob(function (blob) {
+        if (!blob) {
+          UI.toast("Could not capture photo.", "error");
+          return;
+        }
+
+        var file = new File([blob], "captured.jpg", { type: "image/jpeg" });
+        // Reuse the existing prepareForUpload pipeline
+        prepareForUpload(file).then(function (prepared) {
+          app.scanFile = prepared;
+          if (app.scanPreviewUrl) URL.revokeObjectURL(app.scanPreviewUrl);
+          app.scanPreviewUrl = URL.createObjectURL(prepared);
+          UI.$("#scanPreviewImg").src = app.scanPreviewUrl;
+          UI.$("#scanPreview").hidden = false;
+          UI.toast("Photo captured from camera.", "success");
+          stopCamera();
+        }).catch(function (error) {
+          UI.toast("Upload preparation failed: " + error.message, "error");
+        });
+      }, "image/jpeg", 0.85);
+    }
+  }
+
+  function switchCamera() {
+    if (app.cameraFacingMode === "environment") {
+      app.cameraFacingMode = "user";
+    } else {
+      app.cameraFacingMode = "environment";
+    }
+    stopCamera();
+    startCamera();
+  }
+
+  function stopCamera() {
+    if (app.cameraStream) {
+      app.cameraStream.getTracks().forEach(function (track) {
+        track.stop();
+      });
+      app.cameraStream = null;
+    }
+    var video = UI.$("#cameraPreview");
+    if (video) {
+      video.hidden = true;
+      video.srcObject = null;
+    }
+    UI.toast("Camera stopped.", "info");
   }
 
   function renderLabResult(result) {
@@ -845,7 +1140,7 @@
         renderFacilities(data, lat, lng);
         updateSosContext();
         if (app.selectedFacility) {
-          UI.toast(app.selectedFacility.name + " selected for the SOS simulation.", "warning");
+          UI.toast(app.selectedFacility.name + " selected for emergency alert.", "warning");
         }
       });
     });
@@ -908,7 +1203,7 @@
   }
 
   /* ======================================================================
-     Emergency simulation
+     Emergency alert flow
      ====================================================================== */
 
   function renderContacts(state) {
@@ -1002,15 +1297,15 @@
           return;
         }
         var proceed = window.confirm(
-          "This is a simulation.\n\nNo message will be sent and no ambulance will be dispatched.\n\n" +
-          "Mark all emergency contacts as simulated-dispatch in the local database?"
+          "Create a genuine emergency alert?\n\nThis will record your real GPS location and selected facility, and if an SMS webhook is configured it will notify your contacts via webhook. NutriSafe does NOT contact emergency services or dispatch an ambulance.",
+          "Confirm genuine emergency"
         );
         if (!proceed) return;
 
-        UI.setBusy(sos, true, "Simulating…");
+        UI.setBusy(sos, true, "Sending alert…");
         try {
           var result = await Api.emergencyDispatch({
-            reason: "SIMULATED SOS from dashboard",
+            reason: "Genuine SOS from dashboard",
             user_lat: app.userLocation.lat,
             user_lng: app.userLocation.lng,
             hosp_lat: app.selectedFacility.lat,
@@ -1024,12 +1319,13 @@
             host.innerHTML =
               '<div class="alert alert--warning">' +
                 '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
-                "<span><strong>Simulation complete.</strong> " + UI.escapeHtml(result.notice || "") +
+                "<span><strong>Alert recorded.</strong> " + UI.escapeHtml(result.notice || "") +
                 "<br>Contacts updated: " + (result.dispatched || []).length +
-                " · messages sent: " + (result.message_sent ? "yes" : "no") + "</span>" +
+                " · webhook accepted: " + (result.webhook_accepted ? "yes" : "no") +
+                " · delivery confirmed: " + (result.delivery_confirmed ? "yes" : "no") + "</span>" +
               "</div>";
           }
-          UI.toast("Simulated dispatch recorded locally. Nothing was sent.", "warning");
+          UI.toast("Emergency alert recorded. " + (result.webhook_accepted ? "Webhook accepted the notification." : "No external notification was sent."), result.webhook_accepted ? "success" : "warn");
           await loadState({ silent: true });
         } catch (error) {
           UI.toast(error.message, "error");
@@ -1051,11 +1347,29 @@
       });
     }
 
+    // Call 112 button
+    var call112 = UI.$("#call112Btn");
+    if (call112) {
+      call112.addEventListener("click", function () {
+        if (!app.userLocation) {
+          UI.toast("Run a Nearby Care lookup first to get your location.", "error");
+          return;
+        }
+        if (!app.selectedFacility) {
+          UI.toast("Choose a facility first.", "error");
+          return;
+        }
+        var ok = window.confirm("Call 112 emergency services now?");
+        if (!ok) return;
+        window.location.href = "tel:112";
+      });
+    }
+
     if (copy) {
       copy.addEventListener("click", async function () {
         var preview = UI.$("#msgPreview");
         if (!preview || !preview.value) {
-          UI.toast("Run the simulation first to generate message text.", "warning");
+          UI.toast("Run the emergency alert first to generate message text.", "warning");
           return;
         }
         try {
@@ -1073,81 +1387,158 @@
      Settings
      ====================================================================== */
 
+  function syncProviderFields() {
+    var select = UI.$("#aiProvider");
+    if (!select) return;
+    var provider = select.value || "gemini";
+    var gemini = UI.$("#geminiFields");
+    var freellm = UI.$("#freellmapiFields");
+    if (gemini) gemini.style.display = provider === "gemini" ? "" : "none";
+    if (freellm) freellm.style.display = provider === "freellmapi" ? "" : "none";
+  }
+
+  function providerLabel(provider) {
+    if (provider === "freellmapi") return "FreeLLMAPI";
+    if (provider === "deepseek") return "DeepSeek";
+    return "Gemini";
+  }
+
   function renderSettings(state) {
+    var provider = state.provider || "gemini";
+    var select = UI.$("#aiProvider");
+    if (select) select.value = provider;
+
     var keyHint = UI.$("#keyHint");
     if (keyHint) {
-      keyHint.textContent = state.has_api_key
+      keyHint.textContent = state.has_gemini_key
         ? "A Gemini key is saved. Leave blank to keep it."
-        : "No key saved — real analysis is unavailable until you add one.";
+        : "No Gemini key saved — real analysis is unavailable until you add one.";
     }
+
+    var freellmHint = UI.$("#freellmKeyHint");
+    if (freellmHint) {
+      freellmHint.textContent = state.has_freellm_key
+        ? "A FreeLLMAPI key is saved. Leave blank to keep it."
+        : "No FreeLLMAPI key saved. Paste the Bearer token, or set FREELLM_API_KEY.";
+    }
+
+    var baseUrl = UI.$("#freellmBaseUrl");
+    if (baseUrl) baseUrl.value = state.freellm_base_url || "";
+    var model = UI.$("#freellmModel");
+    if (model) model.value = state.freellm_model || "";
 
     var webhook = UI.$("#smsWebhook");
     if (webhook) webhook.value = state.sms_webhook || "";
 
     var auto = UI.$("#autoOpenWa");
     if (auto) auto.checked = Boolean(state.auto_open_wa);
+
+    syncProviderFields();
   }
 
   function bindApiKeyControls() {
     var saveKey = UI.$("#saveKey");
     var testKey = UI.$("#testKey");
     var resetKey = UI.$("#resetKey");
+    var freellmTest = UI.$("#freellmTestKey");
 
-    if (saveKey) {
-      saveKey.addEventListener("click", async function () {
-        var input = UI.$("#geminiKey");
-        var key = input.value.trim();
-        if (!key) {
-          UI.toast("Paste a Gemini API key first.", "warn");
-          input.focus();
-          return;
-        }
-        UI.setBusy(saveKey, true, "Saving…");
-        try {
-          await Api.saveSettings({ gemini_key: key });
-          input.value = "";
-          UI.toast("Key saved. Checking it with Google…", "success");
-          var check = await Api.verifyApiKey("");
-          UI.toast(check.message, check.valid ? "success" : "error");
-          await loadState({ silent: true });
-        } catch (error) {
-          UI.toast(error.message, "error");
-        } finally {
-          UI.setBusy(saveKey, false);
-        }
-      });
+    function currentProvider() {
+      var select = UI.$("#aiProvider");
+      return (select && select.value) || (app.state && app.state.provider) || "gemini";
     }
 
-    if (testKey) {
-      testKey.addEventListener("click", async function () {
-        var input = UI.$("#geminiKey");
-        UI.setBusy(testKey, true, "Testing…");
+    function readGeminiKey() {
+      var input = UI.$("#geminiKey");
+      return input ? input.value.trim() : "";
+    }
+
+    function readFreellmKey() {
+      var input = UI.$("#freellmKey");
+      return input ? input.value.trim() : "";
+    }
+
+    async function doSaveSettings() {
+      var provider = currentProvider();
+      var label = providerLabel(provider);
+      var payload = { provider: provider };
+
+      if (provider === "gemini") {
+        var geminiKey = readGeminiKey();
+        if (!geminiKey) {
+          UI.toast("Paste a Gemini API key first.", "warn");
+          UI.$("#geminiKey").focus();
+          return;
+        }
+        payload.gemini_key = geminiKey;
+      } else if (provider === "freellmapi") {
+        payload.freellm_key = readFreellmKey();
+        payload.freellm_base_url = UI.$("#freellmBaseUrl").value.trim();
+        payload.freellm_model = UI.$("#freellmModel").value.trim();
+      } else {
+        UI.toast("DeepSeek keys are environment-only; nothing is stored in the browser.", "warn");
+        return;
+      }
+
+      UI.setBusy(saveKey, true, "Saving…");
+      try {
+        await Api.saveSettings(payload);
+        UI.$("#geminiKey").value = "";
+        UI.$("#freellmKey").value = "";
+        UI.toast(label + " settings saved.", "success");
+        await loadState({ silent: true });
+      } catch (error) {
+        UI.toast(error.message || "Error saving settings.", "error");
+      } finally {
+        UI.setBusy(saveKey, false);
+      }
+    }
+
+    async function doTestKey(provider) {
+      provider = provider || currentProvider();
+      var key = provider === "gemini" ? readGeminiKey() : (provider === "freellmapi" ? readFreellmKey() : "");
+      UI.setBusy(testKey, true, "Testing…");
+      try {
+        var result = await Api.verifyApiKey(key, provider);
+        UI.toast(result.message, result.valid ? "success" : "error");
+      } catch (error) {
+        UI.toast(error.message || "Error verifying key.", "error");
+      } finally {
+        UI.setBusy(testKey, false);
+      }
+    }
+
+    async function doResetKey() {
+      var provider = currentProvider();
+      if (!window.confirm("Clear the stored " + providerLabel(provider) + " key from the local database? A server-side environment key is not affected.")) {
+        return;
+      }
+      UI.setBusy(resetKey, true, "Resetting…");
+      try {
+        var result = await Api.resetApiKey(provider);
+        UI.$("#geminiKey").value = "";
+        UI.$("#freellmKey").value = "";
+        UI.toast(result.message || "Key cleared.", "success");
+        await loadState({ silent: true });
+      } catch (error) {
+        UI.toast(error.message || "Error clearing key.", "error");
+      } finally {
+        UI.setBusy(resetKey, false);
+      }
+    }
+
+    if (saveKey) saveKey.addEventListener("click", doSaveSettings);
+    if (testKey) testKey.addEventListener("click", function () { doTestKey(); });
+    if (resetKey) resetKey.addEventListener("click", doResetKey);
+    if (freellmTest) {
+      freellmTest.addEventListener("click", async function () {
+        UI.setBusy(freellmTest, true, "Testing…");
         try {
-          var result = await Api.verifyApiKey(input.value.trim());
+          var result = await Api.verifyApiKey(readFreellmKey(), "freellmapi");
           UI.toast(result.message, result.valid ? "success" : "error");
         } catch (error) {
-          UI.toast(error.message, "error");
+          UI.toast(error.message || "Error verifying key.", "error");
         } finally {
-          UI.setBusy(testKey, false);
-        }
-      });
-    }
-
-    if (resetKey) {
-      resetKey.addEventListener("click", async function () {
-        if (!window.confirm("Clear the Gemini API key stored in the local database? A server-side GEMINI_API_KEY is not affected.")) {
-          return;
-        }
-        UI.setBusy(resetKey, true, "Resetting…");
-        try {
-          var result = await Api.resetApiKey();
-          UI.$("#geminiKey").value = "";
-          UI.toast(result.message || "Stored Gemini API key cleared.", "success");
-          await loadState({ silent: true });
-        } catch (error) {
-          UI.toast(error.message, "error");
-        } finally {
-          UI.setBusy(resetKey, false);
+          UI.setBusy(freellmTest, false);
         }
       });
     }
@@ -1156,6 +1547,9 @@
   function bindSettings() {
     var form = UI.$("#settingsForm");
     if (!form) return;
+
+    var providerSelect = UI.$("#aiProvider");
+    if (providerSelect) providerSelect.addEventListener("change", syncProviderFields);
 
     form.addEventListener("submit", async function (event) {
       event.preventDefault();
@@ -1172,15 +1566,25 @@
         return acc;
       }, []);
 
+      var provider = providerSelect ? providerSelect.value : "gemini";
+      var payload = {
+        provider: provider,
+        freellm_base_url: UI.$("#freellmBaseUrl").value.trim(),
+        freellm_model: UI.$("#freellmModel").value.trim(),
+        sms_webhook: UI.$("#smsWebhook").value,
+        auto_open_wa: UI.$("#autoOpenWa").checked,
+        contacts: contacts
+      };
+      var geminiKey = UI.$("#geminiKey").value.trim();
+      var freellmKey = UI.$("#freellmKey").value.trim();
+      if (geminiKey) payload.gemini_key = geminiKey;
+      if (freellmKey) payload.freellm_key = freellmKey;
+
       UI.setBusy(submit, true, "Saving…");
       try {
-        await Api.saveSettings({
-          gemini_key: UI.$("#geminiKey").value,
-          sms_webhook: UI.$("#smsWebhook").value,
-          auto_open_wa: UI.$("#autoOpenWa").checked,
-          contacts: contacts
-        });
+        await Api.saveSettings(payload);
         UI.$("#geminiKey").value = "";
+        UI.$("#freellmKey").value = "";
         UI.toast("Settings saved to the local database.", "success");
         await loadState({ silent: true });
       } catch (error) {

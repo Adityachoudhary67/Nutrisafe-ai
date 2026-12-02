@@ -146,7 +146,8 @@ sample results are generated.
 
 Add up to five contacts in the dashboard's **Contacts** or **Settings** section.
 They are stored locally and are used only to update `last_status` during the
-simulated SOS flow.
+emergency alert flow (the alert is always local; the webhook merely forwards the
+message if configured, and delivery is never claimed).
 
 ---
 
@@ -266,7 +267,7 @@ up to an hour; hard-refresh if the old styling persists.
 | Symptom | Cause / fix |
 |---|---|
 | `ModuleNotFoundError: fastapi` | The virtual environment is not active, or dependencies were not installed. Run `source .venv/bin/activate` and `python -m pip install -r requirements.txt`. |
-| “AI unavailable” | `google-genai` is missing or no key is configured. Install the package and add a key in Settings. |
+| "AI unavailable" | `google-genai` is missing or no key is configured. Install the package and add a key in Settings. |
 | `503 ai_unavailable` from curl | Expected without a key/package. This is not a crash. |
 | `401 invalid_api_key` | The provider rejected the key. Re-paste it in Settings and use **Test key**. |
 | `404 model_unavailable` | `GEMINI_MODEL` is not available to this key. Set it to a model your key can use; the app never substitutes one for you. |
@@ -274,15 +275,16 @@ up to an hour; hard-refresh if the old styling persists.
 | `502 upstream_unavailable` / `504 ai_timeout` | The provider is busy or slow. The server already retried; press **Retry** in the dashboard. |
 | `502 ai_incomplete` | The model returned JSON without every required key. Nothing was saved; retry. |
 | `422 food_not_identified` / `no_readable_results` | The model honestly could not read the upload. Nothing was saved; use a clearer photo or a sharper scan. |
-| “OpenStreetMap lookup failed” | Public Overpass instances are often busy. Retry after the 60-second failure cache expires. |
+| "OpenStreetMap lookup failed" | Public Overpass instances are often busy. Retry after the 60-second failure cache expires. |
 | Map area blank | Leaflet loads from a CDN the first time the Medical Network page opens. Check internet access; the facility list still works. |
 | Charts missing | Chart.js loads from a CDN on `/dashboard`. Check internet access; tables remain available. |
 | Location unavailable | Grant browser location permission. Geolocation requires HTTPS or `localhost`. |
-| “No telemetry” on `/responder` | No position has been posted. This is the correct empty state. |
+| "No telemetry" on `/responder` | No position has been posted. This is the correct empty state. |
 | Port already in use | Stop the other process or set `NUTRISAFE_PORT` to a free port. |
 | `Address already in use` after a crash | Stop the old listener by PID (for example `ss -ltnp \| grep 8000`, then `kill <pid>`), or set `NUTRISAFE_PORT` to a free port. Avoid `pkill -f uvicorn` — it can match the shell you are typing it in. |
 | Changes do not appear | Hard-refresh once; CSS/JS are cached for an hour, fonts/images for a year. |
 | Permission denied writing the database | The directory is not writable by the current user. Move the project to a writable location or set `NUTRISAFE_DB` to a writable path. |
+| "No webhook received" on emergency alert | The configured `sms_webhook` URL returned non-2xx, timed out, or was unreachable. Check the webhook URL and network access. |
 
 ---
 

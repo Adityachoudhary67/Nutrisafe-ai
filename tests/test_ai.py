@@ -13,22 +13,25 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ai_providers as providers  # noqa: E402
 import nutrisafeee as app_module  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 from starlette.datastructures import UploadFile  # noqa: E402
+from fixtures import jpeg_bytes, pdf_bytes, png_bytes  # noqa: E402
 
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
-JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 32
-PDF_BYTES = b"%PDF-1.4\n" + b"0" * 64
+PNG_BYTES = png_bytes()
+JPEG_BYTES = jpeg_bytes()
+PDF_BYTES = pdf_bytes()
 
 
 def make_upload(content=PNG_BYTES, content_type="image/png", filename="meal.png"):
@@ -371,6 +374,129 @@ class TestProviderConfiguration(unittest.TestCase):
         self.assertNotIn("key", json.dumps(described).lower().replace("key_configured", ""))
 
 
+class _FakeResponse:
+    """Minimal urlopen() response supporting the context-manager protocol."""
+
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestFreeLLMAPIProvider(unittest.TestCase):
+    """FreeLLMAPI is an OpenAI-compatible provider with Settings overrides."""
+
+    def setUp(self):
+        providers.clear_runtime_config()
+        self.addCleanup(providers.clear_runtime_config)
+
+    def test_runtime_config_selects_provider_and_settings(self):
+        providers.set_runtime_config(
+            provider="freellmapi",
+            freellm_base_url="http://example.test/v1/",
+            freellm_model="gateway-model",
+            freellm_api_key="secret-token",
+        )
+        self.assertEqual(providers.provider_name(), "freellmapi")
+        self.assertEqual(providers.model_name(), "gateway-model")
+        self.assertEqual(providers.freellm_base_url(), "http://example.test/v1")
+        self.assertEqual(providers.freellm_api_key(), "secret-token")
+        self.assertTrue(providers.supports_vision())
+
+    def test_unknown_runtime_provider_is_ignored(self):
+        providers.set_runtime_config(provider="skynet")
+        with mock.patch.dict(os.environ, {"NUTRISAFE_AI_PROVIDER": ""}):
+            self.assertEqual(providers.provider_name(), "gemini")
+
+    def test_blank_runtime_value_falls_back_to_environment(self):
+        providers.set_runtime_config(freellm_base_url="")
+        with mock.patch.dict(os.environ, {"FREELLM_BASE_URL": "http://env.test/v1"}):
+            self.assertEqual(providers.freellm_base_url(), "http://env.test/v1")
+
+    def test_freellm_messages_use_openai_image_and_file_parts(self):
+        messages = providers._openai_messages(
+            "freellmapi",
+            [
+                {"type": "text", "text": "describe"},
+                {"type": "image", "data": b"img", "mime": "image/png"},
+                {"type": "document", "data": b"pdf", "mime": "application/pdf",
+                 "filename": "report.pdf"},
+            ],
+            "system",
+        )
+        self.assertEqual(messages[0], {"role": "system", "content": "system"})
+        parts = messages[1]["content"]
+        self.assertEqual(parts[0], {"type": "text", "text": "describe"})
+        self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertEqual(parts[2]["type"], "file")
+        self.assertEqual(parts[2]["file"]["filename"], "report.pdf")
+
+    def test_call_freellmapi_sends_bearer_and_returns_content(self):
+        providers.set_runtime_config(
+            provider="freellmapi",
+            freellm_base_url="http://gateway.test/v1",
+            freellm_model="gateway-model",
+            freellm_api_key="secret-token",
+        )
+        response = _FakeResponse({"choices": [{"message": {"content": '{"ok": true}'}}]})
+        with mock.patch.object(providers.urllib.request, "urlopen",
+                               return_value=response) as urlopen:
+            text = providers._call_freellmapi(
+                "secret-token", [{"type": "text", "text": "hi"}], None, "gateway-model"
+            )
+        self.assertEqual(text, '{"ok": true}')
+        request = urlopen.call_args[0][0]
+        self.assertEqual(request.full_url, "http://gateway.test/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
+        # The body is encoded once with compact separators, not pretty-printed.
+        self.assertNotIn(b", ", request.data)
+        self.assertNotIn(b'": ', request.data)
+        self.assertEqual(json.loads(request.data)["model"], "gateway-model")
+
+    def test_encode_json_body_is_compact_and_valid(self):
+        body = providers._encode_json_body({"a": 1, "b": "x"})
+        self.assertEqual(body, b'{"a":1,"b":"x"}')
+        self.assertEqual(json.loads(body), {"a": 1, "b": "x"})
+
+    def test_probe_accepts_an_available_model(self):
+        providers.set_runtime_config(
+            provider="freellmapi", freellm_model="gateway-model",
+            freellm_base_url="http://gateway.test/v1",
+        )
+        response = _FakeResponse({"data": [{"id": "gateway-model"}]})
+        with mock.patch.object(providers.urllib.request, "urlopen", return_value=response):
+            result = providers.probe("secret-token", "freellmapi")
+        self.assertTrue(result["available"])
+        self.assertEqual(result["provider"], "freellmapi")
+
+    def test_probe_reports_model_unavailable(self):
+        providers.set_runtime_config(
+            provider="freellmapi", freellm_model="missing-model",
+            freellm_base_url="http://gateway.test/v1",
+        )
+        response = _FakeResponse({"data": [{"id": "other-model"}]})
+        with mock.patch.object(providers.urllib.request, "urlopen", return_value=response):
+            with self.assertRaises(providers.AIError) as ctx:
+                providers.probe("secret-token", "freellmapi")
+        self.assertEqual(ctx.exception.code, "model_unavailable")
+
+    def test_verify_key_returns_a_dict_for_a_rejected_key(self):
+        failure = providers.AIError(401, "invalid_api_key", "bad key",
+                                    provider="freellmapi", model="auto")
+        with mock.patch.object(providers, "probe", side_effect=failure):
+            result = providers.verify_key("bad-key", "freellmapi")
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["code"], "invalid_key")
+        self.assertNotIn("bad-key", json.dumps(result))
+
+
 # ---------------------------------------------------------------------------
 # AI availability endpoints
 # ---------------------------------------------------------------------------
@@ -607,6 +733,93 @@ class TestAnalyzeLabWithProvider(TempDatabaseTestCase):
         self.assertEqual(self.report_count(), 0)
 
 
+class TestUploadPipeline(TempDatabaseTestCase):
+    """End-to-end checks that large files become small AI inputs and clean up."""
+
+    def setUp(self):
+        super().setUp()
+        self._upload_tmp = tempfile.TemporaryDirectory()
+        self._original_upload_tmp = app_module.UPLOAD_TMP_DIR
+        app_module.UPLOAD_TMP_DIR = self._upload_tmp.name
+
+    def tearDown(self):
+        app_module.UPLOAD_TMP_DIR = self._original_upload_tmp
+        self._upload_tmp.cleanup()
+        super().tearDown()
+
+    def _scan(self, upload):
+        return asyncio.run(app_module.api_scan_food(image=upload, api_key=""))
+
+    def _analyze(self, upload):
+        return asyncio.run(app_module.api_analyze_lab(
+            report_file=upload, report_date="2026-12-01", api_key=""))
+
+    def test_food_image_is_resized_to_jpeg_before_the_provider(self):
+        self.configure_key()
+        with mock.patch.object(providers, "generate_json",
+                               return_value=valid_food_payload()) as generate:
+            self._scan(make_upload(png_bytes(2400, 1200), "image/png"))
+
+        parts = generate.call_args.args[1]
+        self.assertEqual(parts[0]["type"], "image")
+        self.assertEqual(parts[0]["mime"], "image/jpeg")
+        self.assertEqual(parts[0]["data"][:2], b"\xff\xd8")
+        from PIL import Image
+        with Image.open(io.BytesIO(parts[0]["data"])) as resized:
+            self.assertLessEqual(max(resized.size), 1600)
+        self.assertEqual(os.listdir(self._upload_tmp.name), [])
+
+    def test_pdf_is_reduced_to_extracted_text_not_a_document_part(self):
+        self.configure_key()
+        with mock.patch.object(providers, "generate_json",
+                               return_value=valid_lab_payload()) as generate:
+            self._analyze(make_upload(pdf_bytes("Haemoglobin 11.2", pages=2),
+                                      "application/pdf", "r.pdf"))
+
+        parts = generate.call_args.args[1]
+        self.assertFalse(any(part.get("type") == "document" for part in parts))
+        text = "\n".join(part.get("text", "") for part in parts)
+        self.assertIn("REPORT TEXT", text)
+        self.assertIn("Haemoglobin 11.2", text)
+        self.assertEqual(os.listdir(self._upload_tmp.name), [])
+
+    def test_corrupted_image_never_reaches_the_provider(self):
+        self.configure_key()
+        broken = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+        with mock.patch.object(providers, "generate_json") as generate:
+            with self.assertRaises(HTTPException) as ctx:
+                self._scan(make_upload(broken, "image/png"))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.detail["code"], "invalid_image")
+        generate.assert_not_called()
+        self.assertEqual(os.listdir(self._upload_tmp.name), [])
+
+    def test_scan_pdf_is_reported_without_saving(self):
+        self.configure_key()
+        from pypdf import PdfWriter
+        writer = PdfWriter()
+        writer.add_blank_page(width=612, height=792)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        with mock.patch.object(providers, "generate_json") as generate:
+            with self.assertRaises(HTTPException) as ctx:
+                self._analyze(make_upload(buffer.getvalue(), "application/pdf", "scan.pdf"))
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(ctx.exception.detail["code"], "pdf_no_text")
+        generate.assert_not_called()
+        self.assertEqual(self.report_count(), 0)
+        self.assertEqual(os.listdir(self._upload_tmp.name), [])
+
+    def test_temp_files_are_removed_after_a_provider_failure(self):
+        self.configure_key()
+        failure = providers.AIError(504, "ai_timeout", "Deadline expired.",
+                                    provider="gemini", model="m", retryable=True)
+        with mock.patch.object(providers, "generate_json", side_effect=failure):
+            with self.assertRaises(HTTPException):
+                self._scan(make_upload())
+        self.assertEqual(os.listdir(self._upload_tmp.name), [])
+
+
 # ---------------------------------------------------------------------------
 # Database migration
 # ---------------------------------------------------------------------------
@@ -684,8 +897,10 @@ class TestSecurityConfiguration(unittest.TestCase):
         self.assertIn(providers.AIError, handlers)
         self.assertIn(Exception, handlers)
 
-    def test_upload_limit_is_ten_megabytes(self):
-        self.assertEqual(app_module.MAX_UPLOAD_BYTES, 10 * 1024 * 1024)
+    def test_upload_limits_are_one_gibibyte(self):
+        self.assertEqual(app_module.MAX_IMAGE_UPLOAD_BYTES, 1024 ** 3)
+        self.assertEqual(app_module.MAX_PDF_UPLOAD_BYTES, 1024 ** 3)
+        self.assertEqual(app_module.MAX_UPLOAD_BYTES, 1024 ** 3)
 
 
 if __name__ == "__main__":

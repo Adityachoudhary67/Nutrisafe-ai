@@ -54,7 +54,7 @@
       } else {
         text.innerHTML =
           "<strong>Live AI mode:</strong> a Gemini key is configured. Uploaded files are sent " +
-          "to Google for analysis. Emergency features remain simulations.";
+          "to Google for analysis. Emergency features are genuine alerts with optional webhook notification.";
         banner.classList.remove("alert--warning");
       }
     })

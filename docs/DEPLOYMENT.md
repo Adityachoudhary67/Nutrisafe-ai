@@ -213,6 +213,24 @@ present. If `"package_installed": false`, the host did not install
 A `404 model_unavailable` means `GEMINI_MODEL` is not available to that key —
 set it to one the key may use instead of expecting a substitution.
 
+### Emergency webhook verification (optional)
+
+If you configured an `sms_webhook` URL in Settings, verify it is reachable:
+
+```bash
+curl -s "$BASE/api/state" | python -m json.tool | grep sms_webhook
+```
+
+Configure a test webhook URL (e.g. a requestbin or your own endpoint) via
+Settings → SMS Webhook, then trigger an emergency alert and verify the
+webhook receives the POST request with `message` and `source` fields. The
+alert response will record `webhook_accepted: true` + `delivery_confirmed: false`
+if the webhook responds `2xx` (the webhook endpoint acknowledged the POST), or `webhook_accepted: false` + `delivery_confirmed: false` otherwise.
+
+**Important:** The webhook is a fire-and-forget POST. It does not integrate
+with emergency services and delivery is not guaranteed. Do not rely on it for
+critical patient notification.
+
 ---
 
 ## 9. Rotating a key
