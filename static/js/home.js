@@ -689,18 +689,27 @@
     var button = $("#h-locate-btn");
     var status = $("#h-facility-status");
     var host = $("#h-facility-list");
-
+    
+    // Show GPS acquisition indicator immediately
+    host.innerHTML = stateNote("info", "Locating your position...") +
+      '<div class="gps-ring" id="gpsRing"></div>';
+    status.className = "pill amber";
+    
     if (!navigator.geolocation) {
       host.innerHTML = stateNote("error", "This browser does not support location access.");
       return;
     }
     button.disabled = true;
-    host.innerHTML = loadingNote("Locating and querying OpenStreetMap…");
     status.textContent = "Locating…";
     status.className = "pill amber";
-
+    
     navigator.geolocation.getCurrentPosition(function (position) {
-      app.userPos = { lat: position.coords.latitude, lng: position.coords.longitude };
+      app.userPos = { 
+        lat: position.coords.latitude, 
+        lng: position.coords.longitude,
+        accuracy: position.coords.accuracy,
+        timestamp: Date.now()
+      };
       renderSos();
       Api.nearbyMedical(app.userPos.lat, app.userPos.lng).then(function (data) {
         app.facilities = data.top_3_matches || [];

@@ -1268,16 +1268,27 @@
       return;
     }
     var locationText = app.userLocation.lat.toFixed(4) + ", " + app.userLocation.lng.toFixed(4);
+    var accuracyText = "";
+    if (app.userLocation.accuracy) {
+      accuracyText = " · accuracy ±" + Math.round(app.userLocation.accuracy) + " m";
+    }
+    var timeText = "";
+    if (app.userLocation.timestamp) {
+      timeText = " · updated " + UI.formatDate(app.userLocation.timestamp, true);
+    }
     if (!app.selectedFacility) {
       host.className = "alert alert--warning";
       host.innerHTML = '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
-        "<span>Location: <strong>" + UI.escapeHtml(locationText) + "</strong>. Choose a real nearby facility with <strong>Use for SOS</strong> before recording an alert.</span>";
+        "<span>Location: <strong>" + UI.escapeHtml(locationText) + "</strong>" +
+        UI.escapeHtml(accuracyText) + UI.escapeHtml(timeText) +
+        ". Choose a real nearby facility with <strong>Use for SOS</strong> before recording an alert.</span>";
       return;
     }
     host.className = "alert alert--info";
     host.innerHTML = '<svg class="alert__icon" width="20" height="20" aria-hidden="true"><use href="/static/img/icons.svg#i-info"></use></svg>' +
-      "<span>Location: <strong>" + UI.escapeHtml(locationText) + "</strong> · Facility: <strong>" +
-      UI.escapeHtml(app.selectedFacility.name) + "</strong> (" +
+      "<span>Location: <strong>" + UI.escapeHtml(locationText) + "</strong>" +
+      UI.escapeHtml(accuracyText) + UI.escapeHtml(timeText) +
+      " · Facility: <strong>" + UI.escapeHtml(app.selectedFacility.name) + "</strong> (" +
       UI.formatNumber(app.selectedFacility.distance_km, 1) + " km).</span>";
   }
 
@@ -1302,6 +1313,7 @@
         );
         if (!proceed) return;
 
+        sos.classList.add("sos-active");
         UI.setBusy(sos, true, "Sending alert…");
         try {
           var result = await Api.emergencyDispatch({
@@ -1339,6 +1351,7 @@
       cancel.addEventListener("click", async function () {
         try {
           await Api.cancelEmergency();
+          sos.classList.remove("sos-active");
           UI.toast("Contact statuses reset to standby.", "success");
           await loadState({ silent: true });
         } catch (error) {

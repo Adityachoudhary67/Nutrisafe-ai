@@ -1,0 +1,213 @@
+/* ==========================================================================
+   NutriSafe AI — animations layer
+   Gradient meshes, floating particles, heartbeat, entrance transitions,
+   scanning pulses, GPS & SOS indicators, glass cards, modals.
+   All animations respect prefers-reduced-motion via base.css.
+   ========================================================================== */
+
+/* ---------- Mesh gradient background ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .mesh-bg { background-attachment: fixed; }
+}
+
+/* A slow, subtle gradient mesh overlay; optional on <body> or #app */
+.mesh-bg {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(ellipse 80% 50% at 20% 30%, rgba(10,20,40,0.3), transparent),
+    radial-gradient(ellipse 60% 40% at 80% 70%, rgba(50,139,255,0.12), transparent),
+    var(--bg);
+  animation: mesh-flow 30s var(--ease) infinite;
+}
+
+@keyframes mesh-flow {
+  0%, 100% { transform: translate(0, 0); }
+  33% { transform: translate(2%, 1%); }
+  66% { translate: translate(-1%, 2%); }
+}
+
+/* ---------- Floating particles ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .particle { animation: none !important; }
+}
+
+@keyframes float {
+  0%, 100% { transform: translateY(0) translateX(0); }
+  50% { transform: translateY(-20px) translateX(15px); }
+}
+
+.particle {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  background: var(--primary);
+  border-radius: 50%;
+  opacity: 0.6;
+  animation: float 8s var(--ease) infinite;
+  will-change: transform, opacity;
+}
+
+/* ---------- Heartbeat / ECG line ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .heartbeat { animation: none; opacity: 0.5; }
+}
+
+.heartbeat {
+  display: inline-block;
+  animation: beat 0.8s var(--ease) infinite;
+}
+
+@keyframes beat {
+  0%, 100% { transform: scaleY(1); }
+  50% { transform: scaleY(0.3); }
+}
+
+/* ---------- Scan line pulse ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-pulse { animation: none; opacity: 0.5; }
+}
+
+.scan-pulse {
+  animation: scanSweep 3.2s var(--ease) infinite;
+  transform-origin: top center;
+}
+
+@keyframes scanSweep {
+  0%, 100% { top: 12%; opacity: 0.4; }
+  50% { top: 82%; opacity: 1; }
+}
+
+/* ---------- GPS acquisition indicator ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .gps-ring { animation: none; }
+}
+
+.gps-ring {
+  width: 64px;
+  height: 64px;
+  border: 3px solid var(--primary);
+  border-radius: 50%;
+  position: relative;
+  animation: gpsPulse 2s var(--ease) infinite;
+}
+
+.gps-ring::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  border: 3px solid transparent;
+  border-top-color: var(--primary);
+  animation: gpsSpin 1s var(--ease) infinite;
+}
+
+@keyframes gpsPulse {
+  0%, 100% { opacity: 0.6; box-shadow: 0 0 8px rgba(50,139,255,0.4); }
+  50% { opacity: 1; box-shadow: 0 0 20px rgba(50,139,255,0.8); }
+}
+
+@keyframes gpsSpin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+/* GPS accuracy info glow */
+.gps-accuracy {
+  color: var(--text-soft);
+  font-size: var(--step--1);
+}
+
+/* ---------- SOS activation pulse ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .sos-pulse { animation: none; background: var(--danger); }
+}
+
+.sos-active .sos-pulse {
+  animation: sosBlink 1s var(--ease) infinite;
+}
+
+@keyframes sosBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+/* ---------- Modal slide entrance ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-enter { animation: none; opacity: 1; }
+}
+
+.modal-enter {
+  animation: modalSlideIn 220ms var(--ease) forwards;
+  opacity: 0;
+}
+
+@keyframes modalSlideIn {
+  from { transform: translateY(12px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+/* ---------- Card staggered entrance ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .card-enter { animation: none; opacity: 1; transform: none; }
+}
+
+.card-enter {
+  animation: cardStaggerIn 340ms var(--ease) forwards;
+  opacity: 0;
+  transform: translateY(20px);
+}
+
+.card-enter:nth-child(1) { animation-delay: 0ms; }
+.card-enter:nth-child(2) { animation-delay: 100ms; }
+.card-enter:nth-child(3) { animation-delay: 200ms; }
+.card-enter:nth-child(4) { animation-delay: 300ms; }
+.card-enter:nth-child(5) { animation-delay: 400ms; }
+
+@keyframes cardStaggerIn {
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ---------- Loading transition ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .load-fade { animation: none; opacity: 1; }
+}
+
+.load-fade {
+  animation: loadFadeIn 220ms var(--ease) forwards;
+  opacity: 0;
+}
+
+@keyframes loadFadeIn {
+  to { opacity: 1; }
+}
+
+/* ---------- Button hover/press feedback ---------- */
+
+/* Already in components.css; kept here for documentation */
+.btn:hover { transform: translateY(-1px); }
+.btn:active { transform: translateY(0); }
+
+/* ---------- Focus ring ---------- */
+
+/* Reused from tokens.css; kept for reference */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* ==========================================================================
+   END animations.css
+   ========================================================================== */
